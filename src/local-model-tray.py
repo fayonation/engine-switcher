@@ -1268,11 +1268,9 @@ def main():
     def unload_all():
         answer = QMessageBox.question(
             None, "Unload all models",
-            "Stop the local model and unload ComfyUI/Maestro models?\n\n"
-            "Engines the tray has never heard of are stopped too (unrecognized "
-            "GPU holders); desktop apps are never touched. Anything actively "
-            "generating on a registered model is left running — finish or "
-            "cancel it first to free it too.")
+            "Stop registered models, including verified external servers, and "
+            "release idle ComfyUI/Maestro weights? Finish other chats first. "
+            "Visual servers stay open. Busy visual jobs and unrelated apps are left alone.")
         if answer != QMessageBox.StandardButton.Yes:
             return
         start_unload(["stop-all", "--yes"], "Unload all models")

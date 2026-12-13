@@ -4529,20 +4529,28 @@ def cmd_stop_all(regged: dict, confirmed: bool, dry_run: bool) -> int:
     # down, port owned). Those are force-freed after the unit stops.
     occupied = {read_port_state(mid) or int(regged[mid]["port"]) for mid in active}
     external = []
+    unverified = set()
     for mid, m in regged.items():
-        port = int(m["port"])
+        port = read_port_state(mid) or int(m["port"])
         if mid not in active and port not in occupied and port_open(port):
+            if served_model(port) != expected_id(m):
+                unverified.add(port)
+                continue
             occupied.add(port)
-            external.append(mid)
+            external.append((mid, port))
+    failures = []
+    for port in sorted(unverified - occupied):
+        print(f"Skipped port {port}: listener does not identify as a registered model")
+        failures.append(f"port {port}")
     media = media_config()
     if not active and not external and not media:
         print("no model is running and no media engine is configured")
-        return 0
+        return int(bool(failures))
     if not confirmed and not dry_run:
         print(
             "refusing: this unloads every local AI model"
             + (f" ({', '.join(active)})" if active else "")
-            + (f" (external: {', '.join(external)})" if external else "")
+            + (f" (external: {', '.join(mid for mid, _ in external)})" if external else "")
             + (" plus ComfyUI/Maestro models" if media else "")
             + ". Repeat with --yes once the owner agrees."
         )
@@ -4557,17 +4565,20 @@ def cmd_stop_all(regged: dict, confirmed: bool, dry_run: bool) -> int:
             return 1
         if not dry_run:
             clear_port_state(model_id)
-    for model_id in external:
+    for model_id, port in external:
         if dry_run:
-            print(f"would force-free external server on port {regged[model_id]['port']} ({model_id})")
+            print(f"would stop verified external server on port {port} ({model_id})")
             continue
-        print(f"force-freeing external server for {model_id} ...")
-        force_free_model(regged[model_id], dry_run)
-        log({"action": "stop_all", "model": model_id, "external_instance": True,
-             "ok": not port_open(regged[model_id]["port"])})
+        if cmd_stop(regged, model_id, confirmed, dry_run) or port_open(port):
+            failures.append(model_id)
+            print(f"Not cleared: {model_id} on port {port}")
     results = {}
-    failures = []
+    verified = verified_media_urls() if media else {}
     for name, url in media.items():
+        if verified is None or verified.get(name) != url:
+            print(f"{name}: cannot verify configured endpoint; left alone")
+            failures.append(name)
+            continue
         if dry_run:
             print(f"would free {name} at {url}")
             continue
@@ -4576,7 +4587,7 @@ def cmd_stop_all(regged: dict, confirmed: bool, dry_run: bool) -> int:
         state, detail = action(url)
         results[name] = {"result": state, "detail": detail}
         print(f"  {name}: {detail}")
-        if state == "failed":
+        if state not in {"freed","skipped"}:
             failures.append(name)
     # An unknown PID may be a live renderer. Never follow a guarded release
     # (including a busy refusal) with an unconditional process kill.
@@ -5469,8 +5480,8 @@ def usage() -> str:
         "  start <id> [--dry-run] [--fit] start a model when nothing else is running\n"
         "  add <id> [--dry-run] [--fit]  load a model alongside the resident if it fits\n"
         "  stop <id> --yes [--dry-run]   unload a model (needs explicit --yes)\n"
-        "  stop-all --yes [--dry-run]    unload every model: local-model, ComfyUI, Maestro,\n"
-        "                                then unrecognized VRAM holders (deep scan)\n"
+        "  stop-all --yes [--dry-run]    unload registered models and idle ComfyUI/Maestro weights;\n"
+        "                                leaves servers and unrelated processes alone\n"
         "  scan [--yes] [--only-pid <pid>] [--dry-run]\n"
         "                                engine-agnostic pass on its own: report every\n"
         "                                VRAM holder and RAM giant; with --yes stop the\n"

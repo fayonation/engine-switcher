@@ -261,6 +261,9 @@ def main():
     brand.setObjectName("brand")
     nav.addWidget(brand)
     nav.addStretch()
+    close_comfy = QPushButton("Close ComfyUI…")
+    close_comfy.setToolTip("Release the server's remaining memory before changing CPU/GPU mode")
+    nav.addWidget(close_comfy)
     teams = QPushButton("Teams…")
     teams.clicked.connect(lambda: QProcess.startDetached(
         "/usr/bin/python3", [str(home / ".local/bin/local-model-teams")]))
@@ -320,6 +323,9 @@ def main():
     status.setWordWrap(True)
     footer.addWidget(status, 1)
     details = QPushButton("Details")
+    unload = QPushButton("Unload all…")
+    unload.setToolTip("Stop registered models, including external instances, and release idle visual model memory")
+    footer.addWidget(unload)
     buttons = QPushButton("Switch model")
     buttons.setObjectName("primary")
     footer.addWidget(details)
@@ -516,6 +522,46 @@ def main():
 
     def finished(code, exit_status):
         output.extend(bytes(process.readAllStandardOutput()))
+        if process.arguments()[:2] == ["stop", "comfy"] and process.program().endswith("visual-ai-control"):
+            result = output.decode(errors="replace")
+            output.clear()
+            try:
+                data = json.loads(result)
+                if code or not data.get("ok"):
+                    raise ValueError(data.get("error", result))
+                if "--prepare" in process.arguments():
+                    view = data["engines"]["comfy"]
+                    if not view["ready"] or view["unknown"] or view["busy"] or view["jobs"] or view["leases"]:
+                        raise ValueError("ComfyUI has jobs, sessions or uncertain status. Left running.")
+                    if QMessageBox.question(dialog,"Close ComfyUI",
+                            "Close this idle ComfyUI server and release its memory? "
+                            "This forces it to quit. Any work started during confirmation could be lost.",
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                            QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+                        process.start(process.program(), ["stop","comfy","--confirm",data["token"],"--json"])
+                        return
+                else:
+                    QMessageBox.information(dialog,"ComfyUI","Server closed. The next render can start in a different mode.")
+            except (KeyError,ValueError,TypeError) as exc:
+                QMessageBox.warning(dialog,"ComfyUI not closed",str(exc))
+            listing.setEnabled(True)
+            selection()
+            refresh()
+            if not dialog.isVisible():
+                app.quit()
+            return
+        if process.arguments()[:1] == ["stop-all"]:
+            ok = code == 0 and exit_status == QProcess.ExitStatus.NormalExit
+            notify = QMessageBox.information if ok else QMessageBox.warning
+            notify(dialog, "Unload complete" if ok else "Some memory could not be released",
+                   output.decode(errors="replace")[-4000:] or process.errorString())
+            output.clear()
+            listing.setEnabled(True)
+            selection()
+            refresh()
+            if not dialog.isVisible():
+                app.quit()
+            return
         if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
             QMessageBox.critical(dialog if dialog.isVisible() else None,
                                  "Model switch failed",
@@ -643,6 +689,31 @@ def main():
         else:
             start(mid)
 
+    def unload_all():
+        if process.state() != QProcess.ProcessState.NotRunning:
+            return
+        if QMessageBox.question(dialog, "Unload all models",
+                "Stop registered local models, including verified external servers, "
+                "and release idle ComfyUI and Maestro weights? Finish other chats first. "
+                "Visual servers stay open. Busy visual jobs and unrelated apps are left alone.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        listing.setEnabled(False)
+        buttons.setEnabled(False)
+        status.setText("Releasing model memory…")
+        process.start(controller, ["stop-all", "--yes"])
+
+    unload.clicked.connect(unload_all)
+    def close_visual():
+        if process.state() == QProcess.ProcessState.NotRunning:
+            listing.setEnabled(False)
+            buttons.setEnabled(False)
+            status.setText("Checking ComfyUI jobs…")
+            process.start(str(home / ".local/bin/visual-ai-control"), ["stop","comfy","--prepare","--json"])
+    close_comfy.clicked.connect(close_visual)
+    process.stateChanged.connect(lambda state: close_comfy.setEnabled(state == QProcess.ProcessState.NotRunning))
+    process.stateChanged.connect(lambda state: unload.setEnabled(state == QProcess.ProcessState.NotRunning))
     process.finished.connect(finished)
     process.readyReadStandardOutput.connect(
         lambda: output.extend(bytes(process.readAllStandardOutput())))
