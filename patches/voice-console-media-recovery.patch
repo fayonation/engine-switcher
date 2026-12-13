@@ -1,0 +1,312 @@
+diff --git a/src/opencode_voice_console/media_playbook.py b/src/opencode_voice_console/media_playbook.py
+index 190d4c6..3d39ccf 100644
+--- a/src/opencode_voice_console/media_playbook.py
++++ b/src/opencode_voice_console/media_playbook.py
+@@ -5,12 +5,30 @@ a bunny"). Everything else stays conversational or goes to the worker, so the
+ chat model never guesses. Generation runs the same deterministic commands the
+ agent playbooks use (ai-image / ai-video), which own model staging via the
+ engine switcher; this module never loads or unloads a model itself.
++
++It reads the media lease journal written by `ai_media_common` (never writes it)
++so a second identical request is not submitted while the first is still
++rendering, and so a turn can be settled after a console restart.
+ """
+ from __future__ import annotations
+ 
++import hashlib
+ import json
++import os
+ import re
+ import subprocess
++import time
++from pathlib import Path
++
++JOURNAL = Path(os.environ.get(
++    "LOCAL_MEDIA_STATE_DIR",
++    str(Path.home() / ".local/state/local-model/media")))
++
++# Phases a render passes through before it reports a terminal outcome.
++IN_FLIGHT = {"preparing", "submitted", "submit-uncertain", "running"}
++# A wrapper that died mid-render may still own a ComfyUI job. Block a duplicate
++# of that exact request for this long even though the pid is gone.
++ORPHAN_BLOCK_S = 120.0
+ 
+ _VERB = r"(?:create|make|draw|generate|render|produce|design)"
+ _KIND = {
+@@ -40,18 +58,132 @@ def detect(text: str) -> tuple[str, str]:
+     return kind, prompt[:1200]
+ 
+ 
+-def command(kind: str, prompt: str) -> list[str]:
++def prompt_hash(text: str) -> str:
++    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
++
++
++def correlation_key(text: str) -> str:
++    """The per-turn key handed to the wrapper; the raw id is not stored."""
++    return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:16]
++
++
++def process_start(pid) -> int | None:
++    try:
++        data = Path(f"/proc/{pid}/stat").read_text()
++        return int(data.rsplit(")", 1)[1].split()[19])
++    except (OSError, IndexError, ValueError):
++        return None
++
++
++def pid_alive(pid, started=None) -> bool:
++    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
++        return False
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except OSError:
++        pass
++    current = process_start(pid)
++    if isinstance(started, int) and current is not None and current != started:
++        return False  # pid reused by an unrelated process
++    return True
++
++
++def journal_rows() -> list[dict]:
++    """Rows from the media lease journal; unreadable rows are skipped."""
++    try:
++        paths = list(JOURNAL.glob("*.json"))
++    except OSError:
++        return []
++    rows = []
++    for path in paths:
++        try:
++            row = json.loads(path.read_text())
++        except (OSError, ValueError):
++            continue
++        if isinstance(row, dict) and isinstance(row.get("id"), str):
++            rows.append(row)
++    return rows
++
++
++def latest_job(kind: str, prompt: str) -> dict | None:
++    digest = prompt_hash(prompt)
++    rows = [r for r in journal_rows()
++            if r.get("kind") == kind and r.get("prompt_hash") == digest]
++    return max(rows, key=lambda r: r.get("updated") or 0, default=None)
++
++
++def job_for(correlation: str, kind: str) -> dict | None:
++    """The lease written for this exact turn, never a look-alike prompt."""
++    key = correlation_key(correlation)
++    rows = [r for r in journal_rows()
++            if r.get("kind") == kind and r.get("correlation") == key]
++    return max(rows, key=lambda r: r.get("updated") or 0, default=None)
++
++
++def job_block(job: dict | None, now: float | None = None) -> str | None:
++    """Why this journal job must not be started again: live | orphan | None."""
++    if not isinstance(job, dict) or job.get("phase") not in IN_FLIGHT:
++        return None
++    if pid_alive(job.get("pid"), job.get("pid_started")):
++        return "live"
++    stamp = now if now is not None else time.time()
++    try:
++        age = stamp - float(job.get("updated") or 0)
++    except (TypeError, ValueError):
++        return "orphan"
++    return "orphan" if age <= ORPHAN_BLOCK_S else None
++
++
++def active_job(kind: str, prompt: str) -> dict | None:
++    """The job for this exact request that still blocks a second submission."""
++    job = latest_job(kind, prompt)
++    return job if job_block(job) else None
++
++
++def command(kind: str, prompt: str, timeout: float | None = None) -> list[str]:
+     tool = "ai-video" if kind == "video" else "ai-image"
+-    return [tool, "--prompt", prompt]
++    argv = [tool, "--prompt", prompt]
++    if timeout:
++        # The tool owns its deadline, so it can journal and cancel its own
++        # prompt before the console stops waiting.
++        argv += ["--timeout", str(int(timeout))]
++    return argv
++
+ 
++def generate(kind: str, prompt: str, timeout: float | None = None,
++             correlation: str | None = None) -> dict:
++    """Run one generation; returns the tool's JSON summary or {'ok': False}.
+ 
+-def generate(kind: str, prompt: str, timeout: float | None = None) -> dict:
+-    """Run one generation; returns the tool's JSON summary or {'ok': False}."""
++    `correlation` is the owning turn id; only its hash reaches the wrapper and
++    the journal, so two turns with identical prompt text stay distinguishable.
++    """
++    job = active_job(kind, prompt)
++    if job:
++        if job_block(job) == "live":
++            detail = (f"that {kind} is already rendering ({job.get('id')}); "
++                      "not started again")
++        else:
++            detail = (f"a recent {kind} for this exact request stopped "
++                      f"reporting ({job.get('id')}); it may still be finishing "
++                      "at ComfyUI, so nothing was started again")
++        return {"ok": False, "busy": True, "duplicate": True, "error": detail}
+     limit = timeout or (2400 if kind == "video" else 900)
++    env = None
++    if correlation:
++        env = dict(os.environ)
++        env["LOCAL_MEDIA_CORRELATION_ID"] = correlation_key(correlation)
+     try:
+-        result = subprocess.run(command(kind, prompt), capture_output=True,
+-                                text=True, timeout=limit)
+-    except (OSError, subprocess.TimeoutExpired) as exc:
++        result = subprocess.run(command(kind, prompt, limit),
++                                capture_output=True, text=True,
++                                timeout=limit + 120, env=env)
++    except subprocess.TimeoutExpired as exc:
++        return {"ok": False, "timeout": True,
++                "error": (f"{type(exc).__name__}: the render tool did not "
++                          f"report within {int(limit) + 120}s; nothing was "
++                          "resubmitted")}
++    except OSError as exc:
+         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+     lines = [line for line in (result.stdout or "").splitlines() if line.strip()]
+     for line in reversed(lines):
+@@ -60,5 +192,9 @@ def generate(kind: str, prompt: str, timeout: float | None = None) -> dict:
+         except ValueError:
+             continue
+         if isinstance(data, dict) and "ok" in data:
++            if not data.get("ok"):
++                text = str(data.get("error") or "")
++                if "GPU is busy" in text or "GPU busy" in text:
++                    data["busy"] = True
+             return data
+     return {"ok": False, "error": (result.stderr or "no result")[-400:]}
+diff --git a/src/opencode_voice_console/web_backend.py b/src/opencode_voice_console/web_backend.py
+index 8aae214..b408c6c 100644
+--- a/src/opencode_voice_console/web_backend.py
++++ b/src/opencode_voice_console/web_backend.py
+@@ -25,6 +25,9 @@ from .voices import DEFAULT_VOICE, voice_option
+ Thread = threading.Thread
+ 
+ STALE_QUEUE_S = 600
++# A media turn settles only after its lease is old enough to judge; a live
++# renderer is never touched, and a lost outcome is reported, not resubmitted.
++STALE_MEDIA_S = 120
+ STATUS_PHRASES = (
+     'status', 'what is happening', "what's happening", 'what are you doing',
+     'what is the worker doing', "what's the worker doing", 'any update',
+@@ -314,16 +317,28 @@ class WebBackend:
+     def _media(self, turn_id: str, kind: str, prompt: str) -> None:
+         """One bounded local generation; journal the outcome, never retry."""
+         try:
+-            summary = media_playbook.generate(kind, prompt)
++            summary = media_playbook.generate(kind, prompt, correlation=turn_id)
+         except Exception as exc:  # the thread must never die silently
+             summary = {'ok': False, 'error': f'{type(exc).__name__}: {exc}'}
+         if summary.get('ok'):
+-            self.update(turn_id, 'done',
+-                        f"{str(summary.get('kind') or kind).capitalize()} saved: "
+-                        f"{summary.get('output')} ({summary.get('seconds', '?')}s)")
++            self._update_active(
++                turn_id, 'done',
++                f"{str(summary.get('kind') or kind).capitalize()} saved: "
++                f"{summary.get('output')} ({summary.get('seconds', '?')}s)")
++        elif summary.get('busy'):
++            self._update_active(
++                turn_id, 'done',
++                'A render is already in progress for this request, so I did not '
++                'start another one. Nothing was submitted twice.')
++        elif summary.get('timeout'):
++            self._update_active(
++                turn_id, 'ambiguous',
++                f"{str(summary.get('error'))[:300]}. Check the media journal; "
++                'it was not retried.')
+         else:
+-            self.update(turn_id, 'error',
+-                        f"Generation failed: {str(summary.get('error'))[:300]}. Not retried.")
++            self._update_active(
++                turn_id, 'error',
++                f"Generation failed: {str(summary.get('error'))[:300]}. Not retried.")
+ 
+     def _worker_instruction(self, session: str, turn_id: str, text: str) -> str:
+         history = self.history(session)
+@@ -649,7 +664,7 @@ class WebBackend:
+         with self.lock, self.db:
+             changed = self.db.execute(
+                 "UPDATE turns SET state=?,result=?,result_id=?,updated_at=? WHERE id=? AND state IN "
+-                "('submitting','accepted','queued','running','awaiting_user','uncertain') "
++                "('submitting','accepted','queued','running','awaiting_user','uncertain','generating') "
+                 "AND (state IS NOT ? OR result IS NOT ? OR result_id IS NOT ?)",
+                 (state, result, result_id, f'{time.time():.3f}', turn_id, state, result, result_id)).rowcount
+             if changed:
+@@ -698,3 +713,68 @@ class WebBackend:
+                 # Preserve accepted/uncertain state; surface connectivity at the
+                 # HTTP boundary, never mark work complete because polling failed.
+                 continue
++        try:
++            self._reconcile_media()
++        except Exception:
++            pass
++
++    def _reconcile_media(self) -> None:
++        """Settle a media turn whose wrapper vanished. Never resubmits.
++
++        The media thread is not an OpenCode action, so the worker sweep above
++        cannot see it. A live wrapper pid means the render is still ours and is
++        left alone; a finished lease recovers its output; anything else is
++        reported as unknown rather than started again. Leases are matched by the
++        per-turn correlation id, so an unrelated render of identical prompt text
++        can never be adopted.
++        """
++        with self.lock:
++            rows = [dict(r) for r in self.db.execute(
++                "SELECT * FROM turns WHERE route='action' AND state='generating'")]
++        if not rows:
++            return
++        now = time.time()
++        for row in rows:
++            try:
++                age = now - float(row.get('created_at') or 0)
++            except (TypeError, ValueError):
++                age = 0.0
++            kind, _prompt = media_playbook.detect(row.get('text') or '')
++            if not kind:
++                continue
++            job = media_playbook.job_for(row['id'], kind)
++            if job is not None:
++                if media_playbook.job_block(job, now):
++                    continue  # live render, or too recent to judge
++                phase = job.get('phase')
++                if phase == 'done' and job.get('output'):
++                    self._update_active(
++                        row['id'], 'done',
++                        f"{kind.capitalize()} saved: {job['output']} "
++                        "(recovered after restart)")
++                    continue
++                if phase == 'done':
++                    self._update_active(
++                        row['id'], 'ambiguous',
++                        'The render reported success without a saved file; check '
++                        'the media journal. Nothing was resubmitted.')
++                    continue
++                if phase in {'error', 'cancelled', 'unknown', 'absent'}:
++                    self._update_active(
++                        row['id'], 'error',
++                        f"Generation {phase}: {str(job.get('error'))[:200]}. "
++                        "Not retried.")
++                    continue
++                if phase == 'submit-uncertain':
++                    self._update_active(
++                        row['id'], 'ambiguous',
++                        'The render may or may not have been submitted, so it was '
++                        'not retried; check the media journal.')
++                    continue
++                if phase not in media_playbook.IN_FLIGHT:
++                    continue  # unrecognised phase: leave it visible
++            if age > STALE_MEDIA_S:
++                self._update_active(
++                    row['id'], 'ambiguous',
++                    'The render outcome is unknown and was not retried; check '
++                    'the media journal.')

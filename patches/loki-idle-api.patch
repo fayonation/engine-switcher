@@ -1,0 +1,507 @@
+diff --git a/src/opencode_voice_console/web.py b/src/opencode_voice_console/web.py
+index c4a4794..d9c76c6 100644
+--- a/src/opencode_voice_console/web.py
++++ b/src/opencode_voice_console/web.py
+@@ -5,6 +5,7 @@ import argparse
+ import base64
+ import json
+ import os
++import secrets
+ import threading
+ import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+@@ -18,6 +19,145 @@ from .web_backend import WebBackend
+ 
+ STATIC = Path(__file__).with_name('web_static')
+ 
++# Idle proof for controlled memory relief (engine-switcher loki_relief.py).
++# Browser capture is client-side, so presence and capture state arrive as
++# same-origin heartbeats; audio work is counted while it runs. `/api/idle/claim`
++# takes the same lock as job entry, so a relief stop cannot race new work.
++IDLE_API_VERSION = 1
++IDLE_SETTLE_S = 60.0
++CLIENT_TTL_S = 12.0
++CLAIM_TTL_S = 120.0
++PENDING_STATES = ('submitting', 'accepted', 'queued', 'running', 'awaiting_user',
++                  'uncertain', 'generating', 'conversing', 'answered')
++
++
++class VoiceActivity:
++    def __init__(self, backend, audio, mic, clock=time.monotonic):
++        self.backend = backend
++        self.audio = audio
++        self.mic = mic
++        self.clock = clock
++        self.lock = threading.Lock()
++        self.clients = {}
++        self.in_flight = 0
++        self.rendering = 0
++        self.last_activity = clock()
++        self.claim = None
++
++    def touch(self):
++        with self.lock:
++            self.last_activity = self.clock()
++
++    def heartbeat(self, client_id, capturing):
++        with self.lock:
++            # Presence is itself a reason to refuse relief; it is not work.
++            self.clients[client_id] = {'seen': self.clock(),
++                                       'capturing': bool(capturing)}
++
++    def leave(self, client_id):
++        with self.lock:
++            self.clients.pop(client_id, None)
++
++    def enter(self, rendering=False):
++        with self.lock:
++            if self.claim is not None:
++                return False
++            self.in_flight += 1
++            if rendering:
++                self.rendering += 1
++            self.last_activity = self.clock()
++            return True
++
++    def exit(self, rendering=False):
++        with self.lock:
++            self.in_flight = max(0, self.in_flight - 1)
++            if rendering:
++                self.rendering = max(0, self.rendering - 1)
++            self.last_activity = self.clock()
++
++    def _expire(self, now):
++        for client_id, row in list(self.clients.items()):
++            if now - row['seen'] > CLIENT_TTL_S:
++                del self.clients[client_id]
++        if self.claim is not None and now - self.claim['since'] > CLAIM_TTL_S:
++            self.claim = None
++
++    def _pending(self):
++        try:
++            with self.backend.lock:
++                placeholders = ','.join('?' * len(PENDING_STATES))
++                row = self.backend.db.execute(
++                    f'SELECT COUNT(*) FROM turns WHERE state IN ({placeholders})',
++                    PENDING_STATES).fetchone()
++            return int(row[0]) if row is not None else None
++        except Exception:
++            return None
++
++    def _mic_busy(self):
++        try:
++            return bool(self.mic.state[0])
++        except Exception:
++            return True  # unreadable microphone state must refuse relief
++
++    def snapshot(self):
++        now = self.clock()
++        with self.lock:
++            self._expire(now)
++            clients = len(self.clients)
++            capturing = any(row['capturing'] for row in self.clients.values())
++            in_flight = self.in_flight
++            rendering = self.rendering > 0
++            frozen = self.claim is not None
++            frozen_s = round(now - self.claim['since'], 1) if frozen else None
++            idle_s = max(0.0, now - self.last_activity)
++        payload = {'version': IDLE_API_VERSION,
++                   'audio': self.audio is not None,
++                   'clients': clients, 'capturing': capturing,
++                   'in_flight': in_flight, 'pending_turns': self._pending(),
++                   'rendering': rendering, 'mic_held': self._mic_busy(),
++                   'frozen': frozen, 'idle_seconds': round(idle_s, 1)}
++        if frozen_s is not None:
++            payload['frozen_s'] = frozen_s
++        return payload
++
++    def claim_now(self):
++        """Atomically prove idle and freeze audio work; (claim, reason)."""
++        now = self.clock()
++        with self.lock:
++            self._expire(now)
++            if self.claim is not None:
++                return None, 'voice backend is already held for a pause'
++            if self.audio is None:
++                return None, 'CPU audio backend is not loaded'
++            if self.in_flight or self.rendering:
++                return None, 'audio work is in flight'
++            active = [row for row in self.clients.values()
++                      if now - row['seen'] <= CLIENT_TTL_S]
++            if active:
++                return None, 'a browser client is open'
++            if any(row['capturing'] for row in active):
++                return None, 'voice capture is active'
++            if now - self.last_activity < IDLE_SETTLE_S:
++                return None, 'voice backend activity is too recent'
++            pending = self._pending()
++            if pending is None:
++                return None, 'pending turn state is unreadable'
++            if pending:
++                return None, f'{pending} pending turn(s)'
++            if self._mic_busy():
++                return None, 'the microphone is held by another voice client'
++            self.claim = {'id': secrets.token_hex(8), 'since': now}
++            self.last_activity = now
++            return dict(self.claim), ''
++
++    def release(self, claim_id):
++        with self.lock:
++            if self.claim is None or self.claim['id'] != claim_id:
++                return False
++            self.claim = None
++            self.last_activity = self.clock()
++            return True
++
+ 
+ _ACKS: dict = {}
+ 
+@@ -74,6 +214,7 @@ def make_handler(backend, audio=None):
+     mic = MicrophoneWatcher(None, threading.Event())
+     if audio is not None:
+         mic.start()
++    activity = VoiceActivity(backend, audio, mic)
+     class Handler(BaseHTTPRequestHandler):
+         def log_message(self, *args):
+             pass  # No utterances, session IDs or credentials in access logs.
+@@ -100,6 +241,10 @@ def make_handler(backend, audio=None):
+                 return self.send({'error': 'Invalid host'}, 403)
+             url = urlparse(self.path)
+             try:
++                if url.path == '/api/idle':
++                    return self.send(activity.snapshot())
++                if url.path != '/api/health':
++                    activity.touch()
+                 if url.path == '/api/voices':
+                     return self.send({'voices': audio.voices() if audio else []})
+                 if url.path == '/api/hex':
+@@ -173,12 +318,44 @@ def make_handler(backend, audio=None):
+             expected = f'http://{self.headers.get("Host")}'
+             if not self.safe_host() or origin != expected or self.headers.get('Content-Type') != 'application/json':
+                 return self.send({'error': 'Same-origin JSON required'}, 403)
++            lease = None
+             try:
+                 size = int(self.headers.get('Content-Length', '0'))
+                 maximum = 6_000_000 if self.path == '/api/transcribe' else 65536
+                 if not 0 < size <= maximum:
+                     raise ValueError('Invalid request size')
+                 data = json.loads(self.rfile.read(size))
++                if self.path == '/api/client/heartbeat':
++                    client_id = data.get('id')
++                    if not isinstance(client_id, str) or not 0 < len(client_id) <= 80:
++                        raise ValueError('Invalid client id')
++                    activity.heartbeat(client_id, data.get('capturing') is True)
++                    return self.send({'ok': True})
++                if self.path == '/api/client/leave':
++                    client_id = data.get('id')
++                    if not isinstance(client_id, str) or not 0 < len(client_id) <= 80:
++                        raise ValueError('Invalid client id')
++                    activity.leave(client_id)
++                    return self.send({'ok': True})
++                if self.path == '/api/idle/claim':
++                    claim, reason = activity.claim_now()
++                    if claim is None:
++                        return self.send({'ok': False, 'reason': reason}, 409)
++                    return self.send({'ok': True, 'claim': claim['id'],
++                                      'since': claim['since'],
++                                      'expires_s': CLAIM_TTL_S})
++                if self.path == '/api/idle/release':
++                    claim_id = data.get('claim')
++                    if not isinstance(claim_id, str) or not claim_id:
++                        raise ValueError('Invalid claim id')
++                    if not activity.release(claim_id):
++                        return self.send({'ok': False,
++                                          'reason': 'claim is not held'}, 409)
++                    return self.send({'ok': True})
++                lease = self.path in {'/api/speech', '/api/ack'}
++                if not activity.enter(lease):
++                    lease = None
++                    return self.send({'error': 'Voice backend is pausing.'}, 409)
+                 if self.path == '/api/audio/cancel':
+                     if audio is not None:
+                         audio.cancel()
+@@ -234,6 +411,9 @@ def make_handler(backend, audio=None):
+                 self.send({'error': 'Unknown endpoint'}, 404)
+             except Exception as exc:
+                 self.send({'error': str(exc)}, 409)
++            finally:
++                if lease is not None:
++                    activity.exit(lease)
+     return Handler
+ 
+ 
+diff --git a/src/opencode_voice_console/web_static/app.js b/src/opencode_voice_console/web_static/app.js
+index a9efb72..f6eb56f 100644
+--- a/src/opencode_voice_console/web_static/app.js
++++ b/src/opencode_voice_console/web_static/app.js
+@@ -1,6 +1,18 @@
+ 'use strict';
+ const $ = id => document.getElementById(id);
+ const browser = sessionStorage.lokiBrowser || (sessionStorage.lokiBrowser = crypto.randomUUID());
++const client = sessionStorage.lokiClient || (sessionStorage.lokiClient = crypto.randomUUID());
++function tellBackend(capturing) {
++  fetch('/api/client/heartbeat', {method:'POST', headers:{'Content-Type':'application/json'},
++    body:JSON.stringify({id:client, capturing:!!capturing})}).catch(()=>{});
++}
++function leaveBackend() {
++  fetch('/api/client/leave', {method:'POST', headers:{'Content-Type':'application/json'},
++    body:JSON.stringify({id:client}), keepalive:true}).catch(()=>{});
++}
++tellBackend(false);
++setInterval(()=>tellBackend(!!stream), 4000);
++window.addEventListener('pagehide', leaveBackend);
+ let selected = '', generation = '', refreshEpoch = 0, pending = [], sending = false;
+ async function api(path, body) {
+   const r = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
+@@ -225,7 +237,7 @@ async function finishUtterance(force=false) {
+     }
+   }
+ }
+-function endVoice(){stopAudio();if(processor)processor.disconnect();if(source)source.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioContext)audioContext.close();stream=null;frames=[];samples=0;inputBinding=null;$('mute').disabled=true;$('unload').disabled=true;$('connect').disabled=false;$('audio').textContent='Voice ended. Microphone released; accepted work continues.';}
++function endVoice(){stopAudio();if(processor)processor.disconnect();if(source)source.disconnect();if(stream)stream.getTracks().forEach(t=>t.stop());if(audioContext)audioContext.close();stream=null;tellBackend(false);frames=[];samples=0;inputBinding=null;$('mute').disabled=true;$('unload').disabled=true;$('connect').disabled=false;$('audio').textContent='Voice ended. Microphone released; accepted work continues.';}
+ let readyTimer, startingAt=Date.now();
+ async function checkReadiness(){
+   clearTimeout(readyTimer);
+@@ -250,6 +262,7 @@ $('connect').onclick=async()=>{
+     await checkHex();
+     if(hexBusy) throw new Error('Hex has the microphone or its status is unavailable. Try when Hex is idle.');
+     stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,channelCount:1}});
++    tellBackend(true);
+     audioContext=new AudioContext({sampleRate:16000});source=audioContext.createMediaStreamSource(stream);
+     await audioContext.audioWorklet.addModule('/capture.js');
+     processor=new AudioWorkletNode(audioContext,'loki-capture');
+diff --git a/tests/test_web_idle.py b/tests/test_web_idle.py
+new file mode 100644
+index 0000000..334e340
+--- /dev/null
++++ b/tests/test_web_idle.py
+@@ -0,0 +1,229 @@
++"""Fixture-only tests for the idle/claim API added to the voice host.
++
++No audio model, microphone, Hex process or live service is touched: the
++backend database and microphone state are fakes, and the server binds an
++ephemeral loopback port for the duration of one test class.
++"""
++from __future__ import annotations
++
++import json
++import threading
++import unittest
++import urllib.error
++import urllib.request
++from http.server import ThreadingHTTPServer
++from pathlib import Path
++import sys
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
++from opencode_voice_console import web
++
++
++class Clock:
++    def __init__(self):
++        self.now = 1000.0
++
++    def __call__(self):
++        return self.now
++
++    def advance(self, seconds):
++        self.now += seconds
++
++
++class FakeBackend:
++    def __init__(self, pending=0):
++        self.lock = threading.RLock()
++        self.pending = pending
++        self.db = self
++
++    def execute(self, sql, params=()):
++        assert "turns" in sql
++        return self
++
++    def fetchone(self):
++        return (self.pending,)
++
++
++class FakeMic:
++    def __init__(self, busy=False):
++        self.state = (busy, 1)
++
++
++def activity(pending=0, mic_busy=False, audio=True):
++    return web.VoiceActivity(FakeBackend(pending),
++                             object() if audio else None,
++                             FakeMic(mic_busy), Clock())
++
++
++class ActivityTests(unittest.TestCase):
++    def test_a_fresh_idle_backend_reports_the_contract_shape(self):
++        monitor = activity()
++        snapshot = monitor.snapshot()
++        self.assertEqual(snapshot["version"], web.IDLE_API_VERSION)
++        self.assertTrue(snapshot["audio"])
++        self.assertEqual(snapshot["clients"], 0)
++        self.assertFalse(snapshot["capturing"])
++        self.assertEqual(snapshot["in_flight"], 0)
++        self.assertEqual(snapshot["pending_turns"], 0)
++        self.assertFalse(snapshot["rendering"])
++        self.assertFalse(snapshot["mic_held"])
++        self.assertFalse(snapshot["frozen"])
++
++    def test_presence_and_capture_are_visible_then_expire(self):
++        monitor = activity()
++        monitor.heartbeat("tab-1", True)
++        snapshot = monitor.snapshot()
++        self.assertEqual(snapshot["clients"], 1)
++        self.assertTrue(snapshot["capturing"])
++        monitor.clock.advance(web.CLIENT_TTL_S + 1)
++        snapshot = monitor.snapshot()
++        self.assertEqual(snapshot["clients"], 0)
++        self.assertFalse(snapshot["capturing"])
++
++    def test_in_flight_work_blocks_a_claim(self):
++        monitor = activity()
++        self.assertTrue(monitor.enter(rendering=True))
++        claim, reason = monitor.claim_now()
++        self.assertIsNone(claim)
++        self.assertIn("in flight", reason)
++        monitor.exit(rendering=True)
++        monitor.clock.advance(web.IDLE_SETTLE_S + 1)
++        claim, reason = monitor.claim_now()
++        self.assertIsNotNone(claim, reason)
++
++    def test_recent_activity_blocks_a_claim(self):
++        monitor = activity()
++        monitor.touch()
++        claim, reason = monitor.claim_now()
++        self.assertIsNone(claim)
++        self.assertIn("recent", reason)
++
++    def test_pending_turns_block_a_claim(self):
++        monitor = activity(pending=2)
++        monitor.clock.advance(web.IDLE_SETTLE_S + 1)
++        claim, reason = monitor.claim_now()
++        self.assertIsNone(claim)
++        self.assertIn("pending", reason)
++
++    def test_a_held_microphone_blocks_a_claim(self):
++        monitor = activity(mic_busy=True)
++        monitor.clock.advance(web.IDLE_SETTLE_S + 1)
++        claim, reason = monitor.claim_now()
++        self.assertIsNone(claim)
++        self.assertIn("microphone", reason)
++
++    def test_a_claim_freezes_new_work_until_released_or_expired(self):
++        monitor = activity()
++        monitor.clock.advance(web.IDLE_SETTLE_S + 1)
++        claim, reason = monitor.claim_now()
++        self.assertIsNotNone(claim, reason)
++        self.assertTrue(monitor.snapshot()["frozen"])
++        self.assertFalse(monitor.enter())
++        self.assertFalse(monitor.release("wrong"))
++        monitor.clock.advance(web.CLAIM_TTL_S + 1)
++        self.assertFalse(monitor.snapshot()["frozen"])
++        self.assertTrue(monitor.enter())
++        monitor.exit()
++
++    def test_release_unfreezes_the_backend(self):
++        monitor = activity()
++        monitor.clock.advance(web.IDLE_SETTLE_S + 1)
++        claim, _ = monitor.claim_now()
++        self.assertTrue(monitor.release(claim["id"]))
++        self.assertTrue(monitor.enter())
++        monitor.exit()
++
++
++class DummyWatcher:
++    def __init__(self, events, stop_event):
++        self.state = (False, 0)
++
++    def start(self):
++        pass
++
++
++class HandlerTests(unittest.TestCase):
++    def setUp(self):
++        self.original = web.MicrophoneWatcher
++        web.MicrophoneWatcher = DummyWatcher
++        self.settle = web.IDLE_SETTLE_S
++        web.IDLE_SETTLE_S = 0.0
++        self.addCleanup(self.restore)
++        self.server = ThreadingHTTPServer(
++            ("127.0.0.1", 0), web.make_handler(FakeBackend(), object()))
++        self.thread = threading.Thread(target=self.server.serve_forever,
++                                       daemon=True)
++        self.thread.start()
++        self.base = f"http://127.0.0.1:{self.server.server_port}"
++
++    def restore(self):
++        self.server.shutdown()
++        self.server.server_close()
++        web.MicrophoneWatcher = self.original
++        web.IDLE_SETTLE_S = self.settle
++
++    def request(self, path, body=None):
++        data = json.dumps(body).encode() if body is not None else None
++        headers = {"Content-Type": "application/json"} if data else {}
++        if data:
++            headers["Origin"] = self.base
++        request = urllib.request.Request(self.base + path, data=data,
++                                         headers=headers,
++                                         method="POST" if data else "GET")
++        try:
++            with urllib.request.urlopen(request, timeout=3) as response:
++                return response.status, json.load(response)
++        except urllib.error.HTTPError as error:
++            return error.code, json.load(error)
++
++    def test_idle_endpoint_is_read_only_and_versioned(self):
++        status, payload = self.request("/api/idle")
++        self.assertEqual(status, 200)
++        self.assertEqual(payload["version"], web.IDLE_API_VERSION)
++        self.assertTrue(payload["audio"])
++        self.assertEqual(payload["clients"], 0)
++
++    def test_heartbeat_presence_blocks_claim_until_leave(self):
++        status, _ = self.request("/api/client/heartbeat",
++                                 {"id": "tab-1", "capturing": False})
++        self.assertEqual(status, 200)
++        _, snapshot = self.request("/api/idle")
++        self.assertEqual(snapshot["clients"], 1)
++        status, payload = self.request("/api/idle/claim", {})
++        self.assertEqual(status, 409)
++        self.assertIn("client", payload["reason"])
++        self.assertEqual(self.request("/api/client/leave", {"id": "tab-1"})[0],
++                         200)
++        status, payload = self.request("/api/idle/claim", {})
++        self.assertEqual(status, 200, payload)
++        self.assertTrue(payload["claim"])
++
++    def test_claim_is_exclusive_and_releasable(self):
++        status, payload = self.request("/api/idle/claim", {})
++        self.assertEqual(status, 200, payload)
++        claim = payload["claim"]
++        _, snapshot = self.request("/api/idle")
++        self.assertTrue(snapshot["frozen"])
++        status, payload = self.request("/api/idle/claim", {})
++        self.assertEqual(status, 409)
++        status, _ = self.request("/api/idle/release", {"claim": "not-it"})
++        self.assertEqual(status, 409)
++        status, _ = self.request("/api/idle/release", {"claim": claim})
++        self.assertEqual(status, 200)
++        self.assertFalse(self.request("/api/idle")[1]["frozen"])
++
++    def test_audio_work_is_refused_while_a_claim_is_held(self):
++        status, payload = self.request("/api/idle/claim", {})
++        self.assertEqual(status, 200, payload)
++        status, payload = self.request("/api/speech", {"text": "hello"})
++        self.assertEqual(status, 409)
++        self.assertIn("pausing", payload["error"])
++
++    def test_heartbeat_requires_a_client_id(self):
++        status, payload = self.request("/api/client/heartbeat", {})
++        self.assertEqual(status, 409)
++        self.assertIn("client id", payload["error"])
++
++
++if __name__ == "__main__":
++    unittest.main()

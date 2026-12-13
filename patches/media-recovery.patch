@@ -1,0 +1,401 @@
+diff --git a/media/ai_media_common.py b/media/ai_media_common.py
+index bbdd276..464f60b 100644
+--- a/media/ai_media_common.py
++++ b/media/ai_media_common.py
+@@ -6,6 +6,7 @@ workflow JSON's own bindings.
+ """
+ from __future__ import annotations
+ 
++import hashlib
+ import json
+ import os
+ import re
+@@ -16,6 +17,7 @@ import urllib.error
+ import urllib.parse
+ import urllib.request
+ import uuid
++from contextlib import contextmanager
+ from pathlib import Path
+ 
+ COMFY = os.environ.get("COMFY_URL", "http://127.0.0.1:18188").rstrip("/")
+@@ -23,6 +25,202 @@ VISUAL_AI = Path(os.environ.get("VISUAL_AI_ROOT", "/home/fay/apps/visual-ai"))
+ WORKFLOWS = VISUAL_AI / "workflows" / "models"
+ OUT_ROOT = VISUAL_AI / "output" / "comfyui" / "agent"
+ 
++# Per-job media lease: written before any GPU work and updated as the job moves
++# through preparing -> submitted -> done/error/cancelled/running/absent/unknown.
++# It is the crash/cancel record and the duplicate guard; it is not a resource
++# reservation (a live render's memory is already measured as used). The journal
++# holds a prompt hash and a per-turn correlation id, never prompt text.
++MEDIA_STATE = Path(os.environ.get(
++    "LOCAL_MEDIA_STATE_DIR",
++    str(Path.home() / ".local/state/local-model/media")))
++CORRELATION_ENV = "LOCAL_MEDIA_CORRELATION_ID"
++
++
++def _now() -> float:
++    return time.time()
++
++
++def _prompt_hash(prompt: str) -> str:
++    return hashlib.sha256(prompt.encode("utf-8", "replace")).hexdigest()[:16]
++
++
++def correlation_key(text: str) -> str:
++    """Stable, printable per-turn key; the raw id never reaches the journal."""
++    return hashlib.sha256(str(text).encode("utf-8", "replace")).hexdigest()[:16]
++
++
++def _process_start(pid) -> int | None:
++    """/proc start time, for pid-reuse-safe liveness checks."""
++    try:
++        data = Path(f"/proc/{pid}/stat").read_text()
++        return int(data.rsplit(")", 1)[1].split()[19])
++    except (OSError, IndexError, ValueError):
++        return None
++
++
++def _pid_alive(pid, started=None) -> bool:
++    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
++        return False
++    try:
++        os.kill(pid, 0)
++    except ProcessLookupError:
++        return False
++    except OSError:
++        pass  # EPERM (or unknown) still means a process answered
++    current = _process_start(pid)
++    if isinstance(started, int) and current is not None and current != started:
++        return False  # the pid now belongs to an unrelated process
++    return True
++
++
++def _safe_error(text, prompt: str, limit: int = 400) -> str:
++    """Journal detail without prompt text (servers echo request bodies)."""
++    value = str(text)
++    if prompt:
++        for variant in (prompt, json.dumps(prompt)[1:-1]):
++            if variant:
++                value = value.replace(variant, "[prompt removed]")
++    return value[:limit]
++
++
++def journal_path(job_id: str) -> Path:
++    return MEDIA_STATE / f"{job_id}.json"
++
++
++def journal_begin(kind: str, prompt: str, correlation: str | None = None) -> str:
++    """Persist intent before any GPU work, so a crash is reconcilable."""
++    job_id = uuid.uuid4().hex[:12]
++    token = correlation if isinstance(correlation, str) else ""
++    if not token:
++        token = os.environ.get(CORRELATION_ENV, "")
++    token = token.strip()
++    if not token or len(token) > 64 or not all(33 <= ord(c) <= 126 for c in token):
++        token = job_id  # manual `ai-image` run: unique, but no console turn
++    record = {"schema": 2, "id": job_id, "kind": kind, "correlation": token,
++              "prompt_hash": _prompt_hash(prompt),
++              "pid": os.getpid(), "pid_started": _process_start(os.getpid()),
++              "started": _now(), "updated": _now(),
++              "phase": "preparing", "prompt_id": None, "output": None,
++              "error": None, "comfy_url": COMFY, "workflow": None}
++    _journal_write(record)
++    journal_prune()
++    return job_id
++
++
++
++def _journal_write(record: dict) -> None:
++    """Best effort: a journal failure must never fail a finished render."""
++    record["updated"] = _now()
++    target = journal_path(record["id"])
++    temporary = target.with_suffix(".tmp")
++    try:
++        MEDIA_STATE.mkdir(parents=True, exist_ok=True)
++        temporary.write_text(json.dumps(record, indent=1))
++        os.chmod(temporary, 0o600)
++        os.replace(temporary, target)
++    except OSError as exc:
++        log(f"media journal write failed: {exc}")
++    finally:
++        try:
++            temporary.unlink(missing_ok=True)
++        except OSError:
++            pass
++
++
++def journal_update(job_id: str, **fields) -> None:
++    record = journal_get(job_id) or {"schema": 2, "id": job_id}
++    record.update(fields)
++    _journal_write(record)
++
++
++def journal_get(job_id: str) -> dict | None:
++    try:
++        row = json.loads(journal_path(job_id).read_text())
++    except (OSError, ValueError):
++        return None
++    return row if isinstance(row, dict) and row.get("id") == job_id else None
++
++
++def journal_rows() -> list[dict]:
++    """Read-only view for the voice console and diagnostics."""
++    try:
++        paths = list(MEDIA_STATE.glob("*.json"))
++    except OSError:
++        return []
++    rows = []
++    for path in paths:
++        try:
++            row = json.loads(path.read_text())
++        except (OSError, ValueError):
++            continue
++        if isinstance(row, dict) and isinstance(row.get("id"), str):
++            rows.append(row)
++    return rows
++
++
++def journal_prune(hours: float = 24.0) -> None:
++    cutoff = _now() - hours * 3600
++    for row in journal_rows():
++        if (row.get("updated") or row.get("started") or 0) < cutoff:
++            try:
++                journal_path(row["id"]).unlink()
++            except OSError:
++                pass
++
++
++def journal_active(kind: str, prompt: str) -> dict | None:
++    """Our own live render for this exact request, if any."""
++    digest = _prompt_hash(prompt)
++    candidates = [row for row in journal_rows()
++                  if row.get("kind") == kind and row.get("prompt_hash") == digest
++                  and row.get("phase") in {"preparing", "submitted",
++                                           "submit-uncertain", "running"}
++                  and _pid_alive(row.get("pid"), row.get("pid_started"))]
++    return max(candidates, key=lambda r: r.get("updated") or 0,
++               default=None)
++
++
++@contextmanager
++def gate(purpose: str, wait_s: float | None = None):
++    """Exclusive GPU transition gate, shared with local-model."""
++    sys.path.insert(0, str(Path.home() / ".agents/scripts/adaptive-inference"))
++    import gpu_gate
++    if wait_s is None:
++        wait_s = float(os.environ.get("LOCAL_GPU_WAIT_S", "60"))
++    with gpu_gate.hold(purpose, wait_s=wait_s):
++        yield
++
++
++def cancel_prompt(prompt_id: str) -> tuple[str, str]:
++    """Cancel only a queued copy of our prompt; never interrupt the GPU.
++
++    `/interrupt` is global: by the time it is posted the queue may have
++    advanced, so it can stop an unrelated render. A job that is already running
++    is observed only and reported honestly.
++    """
++    try:
++        queue = http_json("GET", "/queue", timeout=10)
++    except Exception as exc:
++        return "unknown", f"queue unreadable: {exc}"
++    running = queue.get("queue_running") or []
++    pending = queue.get("queue_pending") or []
++
++    def _ours(items):
++        return any(isinstance(item, list) and len(item) > 1
++                   and item[1] == prompt_id for item in items)
++
++    if _ours(pending):
++        try:
++            http_json("POST", "/queue", {"delete": [prompt_id]})
++            return "cancelled", "removed from the ComfyUI queue before it ran"
++        except Exception as exc:
++            return "unknown", f"queue delete failed: {exc}"
++    if _ours(running):
++        return ("running", "our job is running; observed only, never "
++                           "interrupted")
++    return "absent", "job not found in the ComfyUI queue"
++
++
+ 
+ def log(msg: str) -> None:
+     print(msg, file=sys.stderr, flush=True)
+@@ -167,22 +365,128 @@ def resolve_destination(out: str | None, kind: str, slug: str,
+     return OUT_ROOT / f"{kind}-{slug}-{time.strftime('%Y%m%d-%H%M%S')}{suffix}"
+ 
+ 
++def _summary(kind: str, wf_path: Path, prompt: str, dest: Path,
++             started: float, extra_settings: dict | None) -> dict:
++    return {
++        "ok": True,
++        "kind": kind,
++        "prompt": prompt,
++        "workflow": str(wf_path),
++        "output": str(dest),
++        "bytes": dest.stat().st_size,
++        "seconds": round(time.time() - started, 2),
++        "comfy_url": COMFY,
++        "settings": extra_settings or {},
++    }
++
++
++def _recover_after_timeout(job: str, kind: str, wf_path: Path, prompt: str,
++                           prefix_slug: str, out: str | None,
++                           extra_settings: dict | None,
++                           timeout: float) -> dict | None:
++    """One last read of our own prompt before cancelling; never resubmit."""
++    record = journal_get(job)
++    if record is None:
++        journal_update(
++            job, phase="unknown",
++            error=f"timeout after {int(timeout)}s; the media lease could not be "
++                  "read, so whether it was submitted is unknown")
++        return None
++    if record.get("phase") == "submit-uncertain":
++        journal_update(
++            job, error=(record.get("error")
++                        or f"timeout after {int(timeout)}s during submission")[:400])
++        return None
++    started = record.get("started") or _now()
++    prompt_id = record.get("prompt_id")
++    if not prompt_id:
++        journal_update(job, phase="unknown",
++                       error=f"timeout after {int(timeout)}s before submission; "
++                             "nothing was sent")
++        return None
++    try:
++        history = http_json("GET", f"/history/{prompt_id}", timeout=30)
++    except Exception as exc:
++        history = {}
++        log(f"timeout recovery read failed: {exc}")
++    entry = history.get(prompt_id) if isinstance(history, dict) else None
++    if isinstance(entry, dict):
++        status = entry.get("status", {})
++        if status.get("status_str") == "success":
++            items = collect_outputs(entry)
++            if items:
++                item = items[0]
++                dest = resolve_destination(out, kind, prefix_slug,
++                                           item["filename"])
++                try:
++                    download(item, dest)
++                except Exception as exc:
++                    journal_update(
++                        job, phase="unknown",
++                        error=_safe_error(
++                            f"finished at the deadline but the download "
++                            f"failed: {exc}", prompt))
++                    return None
++                summary = _summary(kind, wf_path, prompt, dest, started,
++                                   extra_settings)
++                journal_update(job, phase="done", output=summary["output"],
++                               seconds=summary["seconds"], error=None)
++                log("the render finished at the deadline; delivered instead of "
++                    "resubmitting it")
++                return summary
++        elif status.get("status_str") == "error":
++            journal_update(job, phase="error",
++                           error=_safe_error(json.dumps(status), prompt))
++            return None
++    state, detail = cancel_prompt(prompt_id)
++    journal_update(job, phase=state,
++                   error=_safe_error(f"timeout after {int(timeout)}s; {detail}",
++                                     prompt))
++    return None
++
++
+ def run_flow(kind: str, wf_path: Path, overrides: dict, prompt: str,
+              prefix_slug: str, timeout: float, out: str | None,
+              extra_settings: dict | None = None, mutate=None) -> dict:
+     # One GPU transition gate with the engine switcher: a chat model cannot be
+     # swapped in between this check and the render's first allocation.
+-    sys.path.insert(0, str(Path.home() / ".agents/scripts/adaptive-inference"))
+-    import gpu_gate
+-    with gpu_gate.hold(f"render:{kind}", wait_s=float(
+-            os.environ.get("LOCAL_GPU_WAIT_S", "60"))):
+-        return _run_flow_locked(kind, wf_path, overrides, prompt, prefix_slug,
+-                                timeout, out, extra_settings, mutate)
++    with gate(f"render:{kind}"):
++        job = journal_begin(kind, prompt)
++        try:
++            summary = _run_flow_locked(kind, wf_path, overrides, prompt,
++                                       prefix_slug, timeout, out,
++                                       extra_settings, mutate, job)
++        except KeyboardInterrupt:
++            record = journal_get(job) or {}
++            state, detail = "cancelled", "cancelled by owner"
++            if record.get("prompt_id"):
++                state, detail = cancel_prompt(record["prompt_id"])
++            journal_update(job, phase=state, error=_safe_error(detail, prompt))
++            raise
++        except TimeoutError as exc:
++            summary = _recover_after_timeout(job, kind, wf_path, prompt,
++                                             prefix_slug, out, extra_settings,
++                                             timeout)
++            if summary is None:
++                raise
++        except Exception as exc:
++            record = journal_get(job) or {}
++            if record.get("phase") == "submit-uncertain":
++                journal_update(job, error=_safe_error(
++                    record.get("error") or exc, prompt))
++            else:
++                journal_update(job, phase="error",
++                               error=_safe_error(exc, prompt))
++            raise
++        journal_update(job, phase="done", output=summary["output"],
++                       seconds=summary["seconds"])
++        return summary
+ 
+ 
+ def _run_flow_locked(kind: str, wf_path: Path, overrides: dict, prompt: str,
+                      prefix_slug: str, timeout: float, out: str | None,
+-                     extra_settings: dict | None, mutate) -> dict:
++                     extra_settings: dict | None, mutate,
++                     job: str | None = None) -> dict:
+     ensure_engine()
+     spec = load_workflow(wf_path)
+     graph = apply_bindings(spec, overrides)
+@@ -191,7 +495,19 @@ def _run_flow_locked(kind: str, wf_path: Path, overrides: dict, prompt: str,
+     set_save_prefix(graph, f"agent/{kind}-{prefix_slug}")
+     log(f"Submitting {wf_path.name} to {COMFY} ...")
+     started = time.time()
+-    pid = submit(graph)
++    try:
++        pid = submit(graph)
++    except Exception as exc:
++        # The request may still have reached ComfyUI. Record the uncertainty and
++        # never resubmit blindly.
++        if job:
++            journal_update(job, phase="submit-uncertain",
++                           error=_safe_error(
++                               f"submission outcome unknown: {exc}", prompt))
++        raise
++    if job:
++        journal_update(job, phase="submitted", prompt_id=pid,
++                       workflow=str(wf_path), comfy_url=COMFY)
+     log(f"prompt_id {pid}; waiting up to {int(timeout)}s ...")
+     entry = wait_for(pid, timeout)
+     status = entry.get("status", {})
+@@ -203,19 +519,7 @@ def _run_flow_locked(kind: str, wf_path: Path, overrides: dict, prompt: str,
+     item = items[0]
+     dest = resolve_destination(out, kind, prefix_slug, item["filename"])
+     download(item, dest)
+-    elapsed = round(time.time() - started, 2)
+-    summary = {
+-        "ok": True,
+-        "kind": kind,
+-        "prompt": prompt,
+-        "workflow": str(wf_path),
+-        "output": str(dest),
+-        "bytes": dest.stat().st_size,
+-        "seconds": elapsed,
+-        "comfy_url": COMFY,
+-        "settings": extra_settings or {},
+-    }
+-    return summary
++    return _summary(kind, wf_path, prompt, dest, started, extra_settings)
+ 
+ 
+ def fail(exc: Exception) -> int:

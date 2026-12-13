@@ -1,0 +1,377 @@
+--- a/media_render_gate.py
++++ b/media_render_gate.py
+@@ -0,0 +1,44 @@
++"""Minimal render gate for the direct ComfyUI entrypoints.
++
++The engine switcher (`local-model` transitions) and every renderer share one
++exclusive flock in ``gpu_gate``. This module is the whole adoption layer for
++``ai-film``, ``render.py`` and ``ugc_multishot.py``: take the real lock at the
++CLI boundary, release it on exit, and never invent a second lock or a way
++around this one.
++
++There is deliberately no re-entrancy shim and no child-process hand-off. None
++of these three scripts nests another gated call: their subprocesses are ffmpeg,
++scoring and review helpers that never take the gate, so the simplest correct
++behaviour is exactly one real acquire per invocation.
++
++``LOCAL_GPU_WAIT_S`` only sets how long to wait for a busy lock before failing
++with ``gpu_gate.Busy``; it can never skip or weaken the lock. ``enabled=False``
++exists only for read-only modes (``--dry-run``, ``--plan``) that never contact
++ComfyUI.
++"""
++from __future__ import annotations
++
++import os
++import sys
++from contextlib import nullcontext
++from pathlib import Path
++
++DEFAULT_WAIT_S = 60.0
++
++
++def _gpu_gate():
++    """Resolve the same gpu_gate module local-model uses (deployed layout)."""
++    root = str(Path.home() / ".agents/scripts/adaptive-inference")
++    if root not in sys.path:
++        sys.path.insert(0, root)
++    import gpu_gate
++    return gpu_gate
++
++
++def hold(purpose: str, wait_s: float | None = None, enabled: bool = True):
++    """Exclusive GPU gate shared with local-model; releases when the body ends."""
++    if not enabled:
++        return nullcontext()
++    if wait_s is None:
++        wait_s = float(os.environ.get("LOCAL_GPU_WAIT_S", DEFAULT_WAIT_S))
++    return _gpu_gate().hold(purpose, wait_s=wait_s)
+--- a/ai-film
++++ b/ai-film
+@@ -7,6 +7,7 @@
+ HERE = Path(__file__).resolve().parent
+ sys.path.insert(0, str(HERE))
+ import ai_media_common as media
++import media_render_gate
+ 
+ ROOT = media.OUT_ROOT / 'films'
+ 
+@@ -115,4 +116,12 @@
+     print(json.dumps(dict(id=ident,seconds=secs,output=str(video),review=job['gallery'],format='animated stills')))
+ 
+ if __name__=='__main__':
+-    run()
++    try:
++        # The flock above is per film; this is the per-GPU gate shared with
++        # local-model, held across every shot and the CPU finishing. --plan
++        # only prints the parsed job, so it is never gated.
++        with media_render_gate.hold(
++                'render:film', enabled='--plan' not in sys.argv[1:]):
++            run()
++    except Exception as exc:
++        raise SystemExit(media.fail(exc))
+--- a/render.py
++++ b/render.py
+@@ -29,6 +29,9 @@
+ COMFY = "http://127.0.0.1:18188"
+ SEARCH_ROOTS = [Path("/home/fay/apps/visual-ai/output"), Path("/home/fay/apps/visual-ai/ComfyUI/output")]
+ 
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import media_render_gate  # noqa: E402
++
+ 
+ def api(method: str, path: str, body=None, timeout=600):
+     data = None if body is None else json.dumps(body).encode()
+@@ -217,8 +220,15 @@
+ 
+ if __name__ == "__main__":
+     try:
+-        raise SystemExit(main())
++        # Exclusive with local-model transitions; --dry-run never touches
++        # ComfyUI, so it must not queue behind a busy GPU.
++        with media_render_gate.hold(
++                "render:cli", enabled="--dry-run" not in sys.argv[1:]):
++            raise SystemExit(main())
+     except urllib.error.URLError as exc:
+         print(f"ERROR: cannot reach ComfyUI at {COMFY}: {exc}")
+         print("Hint: start it with: visual-ai-control start comfy")
+         raise SystemExit(1)
++    except RuntimeError as exc:
++        print(f"ERROR: {exc}")
++        raise SystemExit(1)
+--- a/ugc_multishot.py
++++ b/ugc_multishot.py
+@@ -28,6 +28,9 @@
+ I2V = WF / "wan-2.2-i2v-a14b-4step.json"
+ OUTROOT = Path("/home/fay/apps/visual-ai/output/comfyui/ugc")
+ 
++sys.path.insert(0, str(Path(__file__).resolve().parent))
++import media_render_gate  # noqa: E402
++
+ 
+ def log(msg: str) -> None:
+     print(msg, file=sys.stderr, flush=True)
+@@ -313,4 +316,12 @@
+ 
+ 
+ if __name__ == "__main__":
+-    raise SystemExit(main())
++    try:
++        # One gate around stills, clips and the gap between them. --dry-run
++        # only prints the plan, so it is never gated.
++        with media_render_gate.hold(
++                "render:cli", enabled="--dry-run" not in sys.argv[1:]):
++            raise SystemExit(main())
++    except RuntimeError as exc:
++        print(f"ERROR: {exc}", file=sys.stderr)
++        raise SystemExit(1)
+--- a/tests/test_gate_only.py
++++ b/tests/test_gate_only.py
+@@ -0,0 +1,225 @@
++"""Gate-only fixtures against the REAL gpu_gate on an isolated HOME.
++
++No stand-ins: ``gpu_gate`` is the deployed module
++(``~/.agents/scripts/adaptive-inference/gpu_gate.py``), imported read-only, but
++HOME is a throwaway directory under /tmp/opencode so its state, lock and info
++files are sandboxed. Nothing starts an engine, submits a render or opens a
++socket: every ComfyUI path in these tests is either read-only CLI validation or
++blocked by the held lock.
++
++The pattern is the important part: while this test holds the real lock, the
++read-only modes (``--dry-run``, ``--plan``) must still succeed, and every real
++render path must fail fast with ``GPU is busy``. That proves both halves of the
++gate without running a GPU job.
++"""
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++
++GATE_ONLY = Path(__file__).resolve().parents[1]
++FIXTURES = Path(__file__).resolve().parent / "fixtures"
++REAL_MEDIA = Path("/home/fay/.agents/scripts/media")
++REAL_ADAPTIVE = Path("/home/fay/.agents/scripts/adaptive-inference")
++
++_TEMP = tempfile.TemporaryDirectory(dir="/tmp/opencode")
++SANDBOX = Path(_TEMP.name)
++os.environ["HOME"] = str(SANDBOX)
++os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
++os.environ["LOCAL_GPU_WAIT_S"] = "0"
++sys.dont_write_bytecode = True
++sys.path.insert(0, str(GATE_ONLY))
++sys.path.insert(0, str(REAL_ADAPTIVE))
++sys.path.insert(0, str(REAL_MEDIA))
++
++import gpu_gate  # noqa: E402  (real module, sandboxed HOME)
++import media_render_gate  # noqa: E402
++
++CHILD_ENV = dict(
++    os.environ,
++    PYTHONPATH=os.pathsep.join(
++        [str(GATE_ONLY), str(REAL_MEDIA), str(REAL_ADAPTIVE)]),
++    LOCAL_GPU_WAIT_S="0",
++    PYTHONDONTWRITEBYTECODE="1",
++)
++
++
++def run_cli(argv: list[str], timeout: float = 60) -> subprocess.CompletedProcess:
++    return subprocess.run([sys.executable, *argv], capture_output=True,
++                          text=True, env=CHILD_ENV, timeout=timeout)
++
++
++class Isolation(unittest.TestCase):
++    def test_state_is_under_the_sandbox_home(self):
++        self.assertTrue(
++            str(gpu_gate.STATE).startswith(str(SANDBOX)),
++            f"gpu_gate state escaped the sandbox: {gpu_gate.STATE}")
++        self.assertTrue(
++            str(media_render_gate.DEFAULT_WAIT_S) == "60.0")
++
++    def test_child_sees_the_same_sandbox_lock(self):
++        code = ("import sys; sys.path.insert(0, %r); import gpu_gate; "
++                "print(gpu_gate.LOCK)" % str(REAL_ADAPTIVE))
++        result = subprocess.run([sys.executable, "-c", code],
++                                capture_output=True, text=True,
++                                env=CHILD_ENV, timeout=30)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(result.stdout.strip(), str(gpu_gate.LOCK))
++
++
++class RealGate(unittest.TestCase):
++    def setUp(self):
++        self.assertIsNone(gpu_gate.holder(), "foreign gate holder before test")
++
++    def tearDown(self):
++        self.assertIsNone(gpu_gate.holder(), "gate leaked past the test")
++
++    def test_hold_reports_and_releases(self):
++        with media_render_gate.hold("render:test"):
++            held = gpu_gate.holder()
++            self.assertEqual(held["purpose"], "render:test")
++            self.assertEqual(held["pid"], os.getpid())
++        self.assertIsNone(gpu_gate.holder())
++
++    def test_second_acquire_is_exclusive(self):
++        with media_render_gate.hold("render:test"):
++            with self.assertRaises(gpu_gate.Busy):
++                with gpu_gate.hold("intruder", wait_s=0):
++                    pass
++
++    def test_disabled_mode_never_takes_the_lock(self):
++        with media_render_gate.hold("render:test", enabled=False):
++            with gpu_gate.hold("real-check", wait_s=0):
++                self.assertEqual(gpu_gate.holder()["purpose"], "real-check")
++
++    def test_wait_is_bounded_and_holds_the_line(self):
++        code = (
++            "import json, sys, time\n"
++            "sys.path.insert(0, {adaptive!r})\n"
++            "sys.path.insert(0, {gate!r})\n"
++            "import gpu_gate, media_render_gate\n"
++            "start = time.monotonic()\n"
++            "try:\n"
++            "    with media_render_gate.hold('render:cli', wait_s=0.3):\n"
++            "        print(json.dumps({{'acquired': True}}))\n"
++            "except gpu_gate.Busy as exc:\n"
++            "    print(json.dumps({{'busy': str(exc), 'lock': str(gpu_gate.LOCK),\n"
++            "                      'elapsed': round(time.monotonic() - start, 2)}}))\n"
++        ).format(adaptive=str(REAL_ADAPTIVE), gate=str(GATE_ONLY))
++        with media_render_gate.hold("render:test"):
++            result = subprocess.run([sys.executable, "-c", code],
++                                    capture_output=True, text=True,
++                                    env=CHILD_ENV, timeout=30)
++        self.assertEqual(result.returncode, 0, result.stderr)
++        report = json.loads(result.stdout)
++        self.assertNotIn("acquired", report)
++        self.assertIn("GPU is busy with render:test", report["busy"])
++        self.assertEqual(report["lock"], str(gpu_gate.LOCK))
++        self.assertGreaterEqual(report["elapsed"], 0.25)
++        self.assertLess(report["elapsed"], 10.0)
++
++
++class CliWhileGateIsBusy(unittest.TestCase):
++    """Hold the real lock; read-only modes pass, render modes refuse fast."""
++
++    def setUp(self):
++        self.assertIsNone(gpu_gate.holder())
++
++    def tearDown(self):
++        self.assertIsNone(gpu_gate.holder())
++
++    def test_render_dry_run_is_not_gated(self):
++        with media_render_gate.hold("render:test"):
++            started = time.monotonic()
++            result = run_cli([str(GATE_ONLY / "render.py"),
++                              "no-such-workflow", "--dry-run"])
++            elapsed = time.monotonic() - started
++        self.assertEqual(result.returncode, 2, result.stderr)
++        self.assertIn("no workflow named", result.stdout)
++        self.assertNotIn("GPU is busy", result.stdout + result.stderr)
++        self.assertLess(elapsed, 15)
++
++    def test_render_real_path_refuses_while_busy(self):
++        with media_render_gate.hold("render:test"):
++            result = run_cli([str(GATE_ONLY / "render.py"),
++                              "no-such-workflow"])
++        self.assertEqual(result.returncode, 1, result.stderr)
++        self.assertIn("GPU is busy with render:test", result.stdout)
++
++    def test_ugc_dry_run_is_not_gated(self):
++        with media_render_gate.hold("render:test"):
++            started = time.monotonic()
++            result = run_cli([str(GATE_ONLY / "ugc_multishot.py"),
++                              "--dry-run",
++                              "--plans", str(FIXTURES / "ugc-plans.json")])
++            elapsed = time.monotonic() - started
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertIn("v01 fixture variant", result.stdout)
++        self.assertNotIn("GPU is busy", result.stdout + result.stderr)
++        self.assertLess(elapsed, 15)
++
++    def test_ugc_real_path_refuses_while_busy(self):
++        with media_render_gate.hold("render:test"):
++            result = run_cli([str(GATE_ONLY / "ugc_multishot.py"),
++                              "--plans", str(SANDBOX / "missing.json")])
++        self.assertEqual(result.returncode, 1, result.stderr)
++        self.assertIn("GPU is busy with render:test", result.stderr)
++
++    def test_film_plan_is_not_gated(self):
++        with media_render_gate.hold("render:test"):
++            started = time.monotonic()
++            result = run_cli([str(GATE_ONLY / "ai-film"),
++                              "--board", str(FIXTURES / "film-board.json"),
++                              "--plan"])
++            elapsed = time.monotonic() - started
++        self.assertEqual(result.returncode, 0, result.stderr)
++        self.assertEqual(json.loads(result.stdout)["shots"][0]["seconds"], 3)
++        self.assertNotIn("GPU is busy", result.stdout + result.stderr)
++        self.assertLess(elapsed, 15)
++
++    def test_film_real_path_refuses_while_busy(self):
++        with media_render_gate.hold("render:test"):
++            result = run_cli([str(GATE_ONLY / "ai-film"),
++                              "--board", str(FIXTURES / "film-board.json")])
++        self.assertEqual(result.returncode, 1, result.stderr)
++        payload = json.loads(result.stdout)
++        self.assertFalse(payload["ok"])
++        self.assertIn("GPU is busy with render:test", payload["error"])
++
++
++class CliWhenFree(unittest.TestCase):
++    def setUp(self):
++        self.assertIsNone(gpu_gate.holder())
++
++    def tearDown(self):
++        self.assertIsNone(gpu_gate.holder(), "gate leaked past the CLI")
++
++    def test_dry_run_and_plan_succeed_without_touching_the_lock(self):
++        gap = run_cli([str(GATE_ONLY / "render.py"),
++                       "no-such-workflow", "--dry-run"])
++        self.assertEqual(gap.returncode, 2)
++        ugc = run_cli([str(GATE_ONLY / "ugc_multishot.py"), "--dry-run",
++                       "--plans", str(FIXTURES / "ugc-plans.json")])
++        self.assertEqual(ugc.returncode, 0, ugc.stderr)
++        film = run_cli([str(GATE_ONLY / "ai-film"),
++                        "--board", str(FIXTURES / "film-board.json"), "--plan"])
++        self.assertEqual(film.returncode, 0, film.stderr)
++        self.assertIsNone(gpu_gate.holder())
++
++    def test_real_path_takes_the_lock_when_free(self):
++        # ugc fails on the missing plans file, but only after entering the gate;
++        # a leaked lock here would be visible to the tearDown assertion.
++        result = run_cli([str(GATE_ONLY / "ugc_multishot.py"),
++                          "--plans", str(SANDBOX / "missing.json")])
++        self.assertEqual(result.returncode, 1)
++        self.assertIn("FileNotFoundError", result.stderr)
++
++
++if __name__ == "__main__":
++    unittest.main()
+--- a/tests/fixtures/ugc-plans.json
++++ b/tests/fixtures/ugc-plans.json
+@@ -0,0 +1,12 @@
++{
++ "brief": "fixture brief, no GPU",
++ "variants": [
++  {
++   "title": "fixture variant",
++   "direction": "static",
++   "shots": [
++    {"seed": 11, "image_prompt": "a plain studio wall", "motion_prompt": "still camera"}
++   ]
++  }
++ ]
++}
+--- a/tests/fixtures/film-board.json
++++ b/tests/fixtures/film-board.json
+@@ -0,0 +1,5 @@
++{
++ "shots": [
++  {"prompt": "a bunny on a plain backdrop", "seconds": 3, "caption": "fixture"}
++ ]
++}

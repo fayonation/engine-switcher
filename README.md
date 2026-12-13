@@ -119,3 +119,9 @@ finish outstanding jobs, quit the tray, stop the services you enabled and
 review `python3 install.py uninstall --dry-run`. Run `python3 install.py
 uninstall` to remove managed files. Model files, registry, runtime data and
 the control token are retained. Review user-unit enablement separately.
+
+## Optional integration patches
+
+See [patches/README.md](patches/README.md) for the coordinated voice-console
+idle API and the optional media recovery/render-gate patches. They are not
+installed by `install.py` and target other checkouts.
