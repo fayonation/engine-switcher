@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 16 16">
+  <title>Engine Switcher</title>
+  <rect width="16" height="16" rx="4" fill="#141d3c"/>
+  <path fill="#54edff" d="M2 9V7Q2 4 5 4H9V2L13 5 9 8V6H5Q4 6 4 7Z"/>
+  <path fill="#d9a3ff" d="M14 7V9Q14 12 11 12H7V14L3 11 7 8V10H11Q12 10 12 9Z"/>
+</svg>

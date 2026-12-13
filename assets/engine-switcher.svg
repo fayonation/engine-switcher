@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 128 128">
+  <title>Engine Switcher</title>
+  <defs>
+    <linearGradient id="tile" x2="0.35" y2="1">
+      <stop stop-color="#293965"/><stop offset="1" stop-color="#0b102b"/>
+    </linearGradient>
+    <linearGradient id="ice" x2="1" y2=".4">
+      <stop stop-color="#388cff"/><stop offset=".65" stop-color="#39e5ff"/><stop offset="1" stop-color="#8dffe1"/>
+    </linearGradient>
+    <linearGradient id="iris" x2="1" y2=".35">
+      <stop stop-color="#ffabf5"/><stop offset=".45" stop-color="#be8aff"/><stop offset="1" stop-color="#6565ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="6" width="120" height="120" rx="32" fill="#060b22"/>
+  <rect x="4" y="3" width="120" height="120" rx="32" fill="url(#tile)" stroke="#6275af" stroke-width="1.5"/>
+  <path fill="url(#ice)" d="M20 70V59C20 42 32 31 49 31H71V20Q71 16 75 19L99 37Q102 39 99 41L75 59Q71 62 71 58V47H49Q37 47 35 59Z"/>
+  <path fill="url(#iris)" d="M108 56V67C108 84 96 95 79 95H57V106Q57 110 53 107L29 89Q26 87 29 85L53 67Q57 64 57 68V79H79Q91 79 93 67Z"/>
+  <path fill="#fff" d="M64 56L71 63 64 70 57 63Z"/>
+</svg>

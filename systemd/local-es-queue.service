@@ -1,0 +1,9 @@
+[Unit]
+Description=Retry deferred local model loads (engine switcher queue)
+After=local-admit.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/local-model queue run --yes
+# A waiting or busy result is normal; the next timer tick retries.
+SuccessExitStatus=0 1 3 4

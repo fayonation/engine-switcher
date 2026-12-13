@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "teams": {
+    "development": {
+      "name": "Development",
+      "brain": "qwen4-35b-a3b-abliterated",
+      "pool": "inkling",
+      "phases": ["brain", "pool", "brain"],
+      "state": "ready"
+    },
+    "development-coresident": {
+      "name": "Development (co-resident)",
+      "mode": "co-resident",
+      "brain": "qwen4-35b-a3b-abliterated-core",
+      "pool": "liquid-pool3",
+      "phases": ["brain", "pool"],
+      "members": [
+        {"role": "brain", "model": "qwen4-35b-a3b-abliterated-core"},
+        {"role": "pool", "model": "liquid-fusion-2b-pool3"}
+      ],
+      "state": "ready"
+    },
+    "development-fast": {
+      "name": "Development fast",
+      "brain": "qwen4-35b-a3b-compact-abliterated",
+      "pool": "inkling",
+      "phases": ["brain", "pool", "brain"],
+      "state": "ready"
+    },
+    "development-fast-coresident": {
+      "name": "Development fast (co-resident)",
+      "mode": "co-resident",
+      "brain": "qwen4-35b-a3b-compact-abliterated-coresident",
+      "pool": "liquid-pool3",
+      "phases": ["brain", "pool"],
+      "members": [
+        {"role": "brain", "model": "qwen4-35b-a3b-compact-abliterated-coresident"},
+        {"role": "pool", "model": "liquid-fusion-2b-pool3"}
+      ],
+      "state": "ready"
+    },
+    "independent-engineering": {
+      "name": "Independent engineering",
+      "brain": "glm-4.7-flash",
+      "pool": "inkling",
+      "phases": ["brain", "pool", "brain"],
+      "state": "provisional",
+      "provisional_reason": "project preset not yet qualified for this host"
+    },
+    "high-speed-execution": {
+      "name": "High-speed execution",
+      "brain": "gpt-oss-20b",
+      "pool": "inkling",
+      "phases": ["brain", "pool", "brain"],
+      "state": "ready"
+    },
+    "v41-flash-team": {
+      "name": "V4.1 Flash team",
+      "mode": "co-resident",
+      "brain": "deepseek-v4.1-flash",
+      "pool": "dspark-v41-mtp-vision-1017-q2",
+      "phases": ["brain", "pool"],
+      "members": [
+        {"role": "brain", "model": "deepseek-v4.1-flash"},
+        {"role": "pool", "model": "dspark-v41-mtp-vision-1017-q2-model"}
+      ],
+      "state": "ready"
+    },
+    "general-live-chat": {
+      "name": "General live chat",
+      "mode": "co-resident",
+      "brain": "general-chat",
+      "pool": "lfm3-voice",
+      "phases": ["brain"],
+      "companion_service": "loki-plan-b-chat.service",
+      "members": [
+        {"role": "brain", "model": "general-chat"}
+      ],
+      "state": "ready"
+    }
+  },
+  "pools": {
+    "inkling": {
+      "model": "inkling-2-mini-pool3",
+      "slots_target": 3,
+      "slots_configured": 3
+    },
+    "bolt": {
+      "model": "nemotron-bolt-e4b",
+      "slots_target": 2,
+      "slots_configured": 2
+    },
+    "liquid-pool3": {
+      "model": "liquid-fusion-2b-pool3",
+      "slots_target": 3,
+      "slots_configured": 3
+    },
+    "lfm3-voice": {
+      "model": "lfm3-voice",
+      "slots_target": 1,
+      "slots_configured": 1
+    },
+    "dspark-v41-mtp-vision-1017-q2": {
+      "model": "dspark-v41-mtp-vision-1017-q2-model",
+      "slots_target": 1,
+      "slots_configured": 1
+    }
+  }
+}

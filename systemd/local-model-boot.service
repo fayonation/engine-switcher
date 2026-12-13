@@ -1,0 +1,15 @@
+[Unit]
+Description=Restore last active local inference model at boot (one at a time)
+# The model only makes sense once the user session and GPU are up.
+# Bifrost is restored/re-synced by local-model itself after the model is up.
+Wants=bifrost-local.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/local-model boot-restore
+TimeoutStartSec=900
+# Nothing to clean up; the model keeps running after this unit exits.
+RemainAfterExit=no
+
+[Install]
+WantedBy=default.target

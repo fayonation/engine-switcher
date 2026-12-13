@@ -1,0 +1,38 @@
+[Unit]
+Description=Local model %i (one at a time, owner-managed)
+# Deliberate restarts are expected; a crash loop is still capped at 3 tries / 5 min.
+StartLimitIntervalSec=5min
+StartLimitBurst=3
+
+[Service]
+Type=exec
+WorkingDirectory=%h
+# Override in a private drop-in when targeting a different device.
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStartPre=/usr/bin/test -r /dev/nvidia0
+ExecStartPre=/usr/bin/test -r /dev/nvidia-uvm
+ExecStart=%h/.local/bin/local-model-exec %i
+TimeoutStartSec=15min
+TimeoutStopSec=120
+Restart=no
+OOMPolicy=stop
+KillMode=control-group
+UMask=0077
+# Sandboxing. This is not a boundary against the owner's own account, but it
+# stops a compromised or careless child from writing outside its own files,
+# swapping the executable, or opening sockets it does not need.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM

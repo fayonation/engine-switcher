@@ -1,0 +1,12 @@
+node_modules/
+.codegraph/
+__pycache__/
+*.pyc
+.env*
+*.key
+*.db*
+*.log
+*.json
+!package.json
+!package-lock.json
+!adaptive-inference/tests/fixtures/teams.json
