@@ -202,6 +202,16 @@ def main():
         loader.exec_module(helpers)
     except Exception:
         helpers = None
+    # Passive speed watcher: observed-under-load tok/s from the tray probe's
+    # sidecar. Absent module degrades to the registry benchmark everywhere.
+    try:
+        loader = importlib.machinery.SourceFileLoader(
+            "local_model_speeds", str(home / ".local/bin/local_model_speeds.py"))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        speeds = importlib.util.module_from_spec(spec)
+        loader.exec_module(speeds)
+    except Exception:
+        speeds = None
     app.setStyleSheet(getattr(helpers, "MIDNIGHT", ""))
     dialog = QDialog()
     dialog.setWindowTitle("Engine Switcher · Models")
@@ -266,7 +276,7 @@ def main():
     for n, width in enumerate([148, 129, 106, 122, 130, 126], 1):
         listing.setColumnWidth(n, width)
     layout.addWidget(listing, 1)
-    hint = QLabel("Context in tokens    ·    ≈ Estimate    ·    — Unknown    ·    Speed based on prior measurements    ·    Fit checked before switching")
+    hint = QLabel("Context in tokens    ·    ≈ Estimate    ·    — Unknown    ·    Speed: observed under live load when running, ≈ prior benchmark otherwise    ·    Fit checked before switching")
     hint.setObjectName("hint")
     layout.addWidget(hint)
     footer = QHBoxLayout()
@@ -300,12 +310,18 @@ def main():
         if engines.findText(engine) < 0:
             engines.addItem(engine)
         ctx = (helpers.model_context(entry) if helpers else None) or entry.get("context")
+        if speeds:
+            tok_s, tok_estimate, tok_tip = speeds.display(entry, {}, False)
+        else:
+            tok_s, tok_estimate, tok_tip = entry.get("measured_tok_s"), True, None
         cells = [name, QTableWidgetItem(engine), Metric(ctx, tokens=True),
-                 Metric(entry.get("measured_tok_s"), estimate=True),
+                 Metric(tok_s, estimate=tok_estimate),
                  memory_cell(entry, "ram_mib"), memory_cell(entry, "vram_mib"),
                  QTableWidgetItem("Checking…" if entry.get("enabled") else "Disabled")]
         for col, cell in enumerate(cells):
             listing.setItem(row, col, cell)
+        if tok_tip:
+            listing.item(row, 3).setToolTip(tok_tip)
     listing.sortItems(0, Qt.SortOrder.AscendingOrder)
     listing.setSortingEnabled(True)
 
@@ -402,6 +418,9 @@ def main():
         running.clear()
         running.update(r["id"] for r in snap.get("residents", []) if r.get("id") in models)
         units = []
+        # Observed-under-load tok/s from the watcher's sidecar (read fresh
+        # each refresh; a missing file or module keeps the benchmark cell).
+        doc = speeds.load() if speeds else {"models": {}}
         listing.setSortingEnabled(False)
         for row in range(listing.rowCount()):
             mid = row_id(row)
@@ -416,6 +435,11 @@ def main():
             cell = listing.item(row, 6)
             cell.setText(state)
             cell.setForeground(QColor("#8dffe1" if state == "Running" else "#b0bfdc"))
+            if speeds:
+                tok_s, tok_estimate, tok_tip = speeds.display(entry, doc, mid in running)
+                tok_cell = Metric(tok_s, estimate=tok_estimate)
+                tok_cell.setToolTip(tok_tip)
+                listing.setItem(row, 3, tok_cell)
         listing.setSortingEnabled(True)
         if units:
             usage.start("systemctl", ["--user", "show", "-p", "Id,MemoryCurrent", "--", *units])

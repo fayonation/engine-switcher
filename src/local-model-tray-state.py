@@ -76,7 +76,24 @@ def _local_model():
     return "local-model"      # last resort: PATH lookup by the caller
 
 
+def _import_speeds():
+    """The shared passive-speed module (repo checkout, ~/.local/bin, env)."""
+    candidates = []
+    if os.environ.get("LOCAL_MODEL_SPEEDS_MODULE"):
+        candidates.append(Path(os.environ["LOCAL_MODEL_SPEEDS_MODULE"]).expanduser())
+    candidates.append(Path(__file__).resolve().parent / "local_model_speeds.py")
+    candidates.append(Path.home() / ".local/bin/local_model_speeds.py")
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                return SourceFileLoader("local_model_speeds", str(candidate)).load_module()
+            except Exception:
+                continue
+    return None
+
+
 discovery = _import_discovery()
+speeds = _import_speeds()
 LOCAL_MODEL = _local_model()
 # A speed line in any engine's log: kept for callers that still import it
 # here; the reading itself is shared through discovery.
@@ -89,7 +106,10 @@ try:
     if tray is None:
         raise OSError("tray module not found")
     models = tray.registry_models(tray.load_json(tray.REGISTRY))
-    state = tray.probe_state(models)
+    # Unit states are read once and shared with the speed watcher below,
+    # so the watcher never triggers a second systemctl round-trip.
+    unit_states = tray.read_unit_states([m.get("unit") for m in models])
+    state = tray.probe_state(models, unit_states)
 except Exception:
     sys.exit(0)
 
@@ -336,4 +356,27 @@ if not out.get("id"):
             first.get("engine"), first.get("engine"))
         out["status"] = "discovered"
         out["tok_s"] = first.get("tok_s")
+# Passive speed watcher (owner request 2026-12-13): sample each resident
+# engine's own /metrics counters and persist a rolling window, so the Models
+# console can show observed-under-load speed next to the registry benchmark.
+# Read-only with respect to the engines; a failed probe never writes.
+if speeds:
+    try:
+        doc = speeds.load()
+        updated = False
+        watch = tray.effective_ports(models, unit_states)[:3]
+        for row in out.get("discovered") or []:
+            port = row.get("port")
+            if isinstance(port, int) and port not in watch:
+                watch.append(port)
+        for port in watch:
+            sample = speeds.totals_sample(speeds.fetch_metrics(port))
+            if sample is None:
+                continue
+            speeds.record(doc, sample)
+            updated = True
+        if updated:
+            speeds.save(doc)
+    except Exception:
+        pass
 print(json.dumps(out))

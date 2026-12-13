@@ -1073,17 +1073,18 @@ def read_unit_states(units):
     return parse_systemctl_show(result.stdout)
 
 
-def probe_state(models, unit_states=None):
-    """Ground truth for the header: units first, then the backend."""
-    active_doc = load_json(ACTIVE)
-    # `local-model add` residents serve on a secondary port recorded in the
-    # ports state, not their registry port; the probe must honor that.
-    secondary_ports = read_secondary_ports()
+def effective_ports(models, unit_states=None, active_doc=None):
+    """Ports worth probing for live state, in priority order.
+
+    `local-model add` residents serve on a secondary port recorded in the
+    ports state, not their registry port; the active unit's own effective
+    port (multi-load residents, maya's 8080) comes first, the active-doc
+    hint row next, and the primary 18080 stays the fallback."""
     if unit_states is None:
         unit_states = read_unit_states([m.get("unit") for m in models])
-    # The backend may serve on the active unit's own effective port (multi-load
-    # residents, maya's 8080), not only the primary 18080. Probe those
-    # ports first; the primary stays the fallback.
+    if active_doc is None:
+        active_doc = load_json(ACTIVE)
+    secondary_ports = read_secondary_ports()
     ports = []
     for model in models:
         if (isinstance(unit_states, dict)
@@ -1100,6 +1101,14 @@ def probe_state(models, unit_states=None):
             ports.append(port)
     if MODEL_PORT not in ports:
         ports.append(MODEL_PORT)
+    return ports
+
+
+def probe_state(models, unit_states=None):
+    """Ground truth for the header: units first, then the backend."""
+    ports = effective_ports(models, unit_states)
+    active_doc = load_json(ACTIVE)
+    secondary_ports = read_secondary_ports()
     health = None
     for port in ports[:3]:
         health = http_json(f"http://127.0.0.1:{port}/health",

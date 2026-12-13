@@ -31,6 +31,7 @@ BIN_NAMES = {
     "local-model-tray",
     "model-vitals",
     "local_model_profiles.py",
+    "local_model_speeds.py",
 }
 ADAPTIVE_FILES = {
     "admit/__init__.py",
@@ -127,6 +128,7 @@ def build_source(root: Path) -> None:
         "local-model-tray.py": "#!/usr/bin/env python3\nprint('tray')\n",
         "model-vitals.py": "#!/usr/bin/env python3\nprint('vitals')\n",
         "local_model_profiles.py": '"""Fixture profile module."""\nVALUE = 1\n',
+        "local_model_speeds.py": '"""Fixture speeds module."""\nWINDOW_S = 600.0\n',
     }
     for name, text in scripts.items():
         write(root / "src" / name, text, 0o755)
@@ -244,7 +246,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(self.installed_bin(), BIN_NAMES)
         for name in BIN_NAMES:
             path = self.home / ".local" / "bin" / name
-            expected = 0o644 if name == "local_model_profiles.py" else 0o755
+            expected = 0o644 if name.endswith(".py") else 0o755
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), expected, name)
             self.assertTrue(path.is_file())
 
@@ -289,7 +291,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(data["schema"], 1)
         self.assertEqual(data["package"], "engine-switcher")
         self.assertEqual(data["version"], "0.1.0")
-        self.assertEqual(len(data["files"]), 21)
+        self.assertEqual(len(data["files"]), 22)
         self.assertTrue(data["created_dirs"])
         for dest, meta in data["files"].items():
             path = Path(dest)
@@ -689,6 +691,7 @@ class InstallerTests(unittest.TestCase):
         proc = self.run_cli("install", "--dry-run", "--no-systemctl", "--root", str(REPO))
         self.assertEqual(list(self.home.iterdir()), [])
         self.assertIn("local_model_profiles.py", proc.stdout)
+        self.assertIn("local_model_speeds.py", proc.stdout)
         self.assertIn("admit/__main__.py", proc.stdout)
         self.assertIn("local-admit.service", proc.stdout)
         self.assertIn("engine-switcher.svg", proc.stdout)
