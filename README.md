@@ -9,6 +9,20 @@ License: MIT (see [LICENSE](LICENSE)). This repository does not include
 models, engine binaries, credentials, the gateway, or a working gateway
 configuration. Do not copy a workstation home directory into this repository.
 
+## Midnight desktop
+
+Click the tray icon or choose **Models…** to search and sort the model table.
+Select a row to inspect details, switch, or unload a running model. Switching
+replaces residents; use **Settings… → Tools → Model actions** to add alongside.
+Settings also groups deferred loads, favorites, memory controls and diagnostics.
+Quitting the tray leaves models running.
+
+Context is in tokens. `≈` marks estimates (registry memory or prior generation
+speed); `—` means unknown. A running service's live RAM is systemd
+`MemoryCurrent`, including charged file cache, not a prediction of reclaimable
+memory. VRAM per row is an estimate. The top meters show system availability
+before reserves; the controller checks fit when switching.
+
 ## Prerequisites
 
 Use an ordinary user account with a graphical session and a working

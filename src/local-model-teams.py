@@ -334,10 +334,10 @@ class PreflightDialog(QDialog):
              (fields["queue_impact"] or "none"))
         blockers = line("Blockers", ", ".join(fields["blockers"]) or "none")
         blockers.setStyleSheet(
-            "color: #b3261e;" if fields["blockers"] else "color: palette(mid);")
+            "color: #ff879e;" if fields["blockers"] else "color: #b0bfdc;")
         warnings = line("Warnings", ", ".join(fields["warnings"]) or "none")
         warnings.setStyleSheet(
-            "color: #b26a00;" if fields["warnings"] else "color: palette(mid);")
+            "color: #ffd38d;" if fields["warnings"] else "color: #b0bfdc;")
         layout.addStretch(1)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
@@ -356,7 +356,7 @@ class TeamCard(QFrame):
         self.setFrameShape(QFrame.Shape.StyledPanel)
         self.setObjectName("teamCard")
         self.setStyleSheet(
-            "QFrame#teamCard { border: 1px solid palette(mid); border-radius: 8px; "
+            "QFrame#teamCard { border: 1px solid #293965; border-radius: 8px; "
             "margin: 2px; padding: 4px; }")
         layout = QVBoxLayout(self)
         header = QHBoxLayout()
@@ -367,17 +367,17 @@ class TeamCard(QFrame):
         title.setFont(font)
         header.addWidget(title)
         badge = QLabel(team["mode"])
-        badge.setStyleSheet("color: palette(mid);")
+        badge.setStyleSheet("color: #b0bfdc;")
         header.addWidget(badge)
         state = QLabel(f"{team['status']} ({team['loaded']}/{team['total']})")
         state.setStyleSheet(
-            "color: #2e7d32;" if team["status"] == "loaded" else
-            "color: #b26a00;" if team["status"] == "partial" else
-            "color: palette(mid);")
+            "color: #8dffe1;" if team["status"] == "loaded" else
+            "color: #ffd38d;" if team["status"] == "partial" else
+            "color: #b0bfdc;")
         header.addWidget(state)
         if team["state"] in ("pending", "provisional"):
             tag = QLabel(team["state"])
-            tag.setStyleSheet("color: #b26a00;")
+            tag.setStyleSheet("color: #ffd38d;")
             header.addWidget(tag)
         header.addStretch(1)
         if team["mode"] == "co-resident":
@@ -406,7 +406,7 @@ class TeamCard(QFrame):
         if team.get("note"):
             note = QLabel(team["note"])
             note.setWordWrap(True)
-            note.setStyleSheet("color: palette(mid);")
+            note.setStyleSheet("color: #b0bfdc;")
             layout.addWidget(note)
         grid = QGridLayout()
         grid.setColumnStretch(1, 1)
@@ -423,16 +423,16 @@ class TeamCard(QFrame):
                 + (f"\nnot registered" if not member["registered"] else ""))
             grid.addWidget(name, row_index, 1)
             meta = QLabel(f"{member['engine']} · {_fmt_vram(member['vram_mib'])}")
-            meta.setStyleSheet("color: palette(mid);")
+            meta.setStyleSheet("color: #b0bfdc;")
             grid.addWidget(meta, row_index, 2)
             if not member["registered"] or not member["enabled"]:
                 state = QLabel("unavailable")
-                state.setStyleSheet("color: #b3261e;")
+                state.setStyleSheet("color: #ff879e;")
                 grid.addWidget(state, row_index, 3)
                 continue
             if member.get("shared_with"):
                 shared = QLabel(f"In use by {member['shared_with']}")
-                shared.setStyleSheet("color: palette(mid);")
+                shared.setStyleSheet("color: #b0bfdc;")
                 shared.setToolTip(
                     "This worker pool is loaded by another co-resident team; "
                     "stop that team first.")
@@ -454,8 +454,8 @@ class TeamCard(QFrame):
 class TeamsWindow(QDialog):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Local Models — Teams")
-        self.resize(820, 680)
+        self.setWindowTitle("Engine Switcher · Teams")
+        self.resize(980, 720)
         self.document = load_json(TEAMS) or {}
         self.registry = load_json(REGISTRY) or {}
         self.process = QProcess(self)
@@ -529,6 +529,8 @@ class TeamsWindow(QDialog):
             spec = importlib.util.spec_from_loader(loader.name, loader)
             helpers = importlib.util.module_from_spec(spec)
             loader.exec_module(helpers)
+            if hasattr(helpers, "MIDNIGHT") and not self.styleSheet():
+                self.setStyleSheet(helpers.MIDNIGHT)
             rows = helpers.registry_models(self.registry)
             units = helpers.read_unit_states([r.get("unit") for r in rows])
             state = helpers.probe_state(rows, units)
@@ -588,17 +590,17 @@ class TeamsWindow(QDialog):
         self._on_success = on_success
         self._quiet = quiet
         self.status.setText(description + " …")
-        self.status.setStyleSheet("color: #b26a00;")
+        self.status.setStyleSheet("color: #ffd38d;")
         if not quiet:
             self.setEnabled(False)
         self.process.start("/usr/bin/python3", [LOCAL_MODEL, *args])
 
     def render_gate(self):
         self.gate_label.setText(gate_text(self.gate))
-        style = ("color: #b3261e;" if self.gate["disabled"] or
+        style = ("color: #ff879e;" if self.gate["disabled"] or
                  self.gate["violations"] else
-                 "color: #b26a00;" if self.gate["paused"] else
-                 "color: #2e7d32;")
+                 "color: #ffd38d;" if self.gate["paused"] else
+                 "color: #8dffe1;")
         self.gate_label.setStyleSheet(style)
         self.reservation_label.setText(reservation_text(self.reservations))
         # Safe disable is meaningless while the gate is already paused.
@@ -684,12 +686,12 @@ class TeamsWindow(QDialog):
         self._quiet = False
         if code == 0 and exit_status == QProcess.ExitStatus.NormalExit:
             self.status.setText(text.splitlines()[-1] if text else "Done.")
-            self.status.setStyleSheet("color: #2e7d32;")
+            self.status.setStyleSheet("color: #8dffe1;")
             if callback is not None:
                 callback(text)
         else:
             self.status.setText("Failed. See the error dialog.")
-            self.status.setStyleSheet("color: #b3261e;")
+            self.status.setStyleSheet("color: #ff879e;")
             QMessageBox.critical(self, "Team action failed",
                                  text[-6000:] or f"exit {code}")
         if not quiet:

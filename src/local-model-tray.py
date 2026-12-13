@@ -17,7 +17,7 @@ import urllib.request
 from pathlib import Path
 
 from PyQt6.QtCore import QLockFile, QProcess, QStandardPaths, Qt, QTimer
-from PyQt6.QtGui import QColor, QCursor, QFont, QIcon, QPainter, QPixmap
+from PyQt6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (QApplication, QInputDialog, QMenu, QMessageBox,
                              QSystemTrayIcon)
 
@@ -1131,6 +1131,42 @@ def probe_state(models, unit_states=None):
 # --------------------------------------------------------------------------
 # Tray application
 
+MIDNIGHT = """
+QDialog, QMessageBox, QMenu { background:#111b36; }
+QScrollArea, QScrollArea > QWidget > QWidget, QTabWidget::pane { background:#111b36; border:none; }
+QFrame#gateStrip, QFrame#teamCard { background:#172546; border-radius:8px; padding:6px; }
+QTabBar::tab, QToolButton { padding:10px; background:#111b36; border:none; }
+QTabBar::tab:selected, QToolButton:hover, QToolButton:focus { background:#173757; color:#39e5ff; }
+QToolButton:disabled { color:#b0bfdc; }
+QWidget { color:#f1f5ff; font-size:15px; }
+QLabel#brand { font-size:19px; font-weight:bold; }
+QLabel#hint { color:#b0bfdc; font-size:13px; }
+QPushButton, QComboBox, QLineEdit, QMenu::item {
+    background:#1b2949; padding:10px 15px; border:1px solid transparent; border-radius:7px;
+}
+QPushButton:hover, QMenu::item:selected, QComboBox QAbstractItemView {
+    background:#173757; color:#39e5ff;
+}
+QPushButton#primary { background:#39e5ff; color:#0b102b; font-weight:bold; }
+QPushButton:disabled, QPushButton#primary:disabled { background:#1b2949; color:#8898bc; }
+QWidget:focus { border:1px solid #be8aff; }
+QTableWidget { background:#111b36; border:1px solid #253457;
+    selection-background-color:#173757; selection-color:#39e5ff; }
+QTableWidget::item { padding:6px; border-bottom:1px solid #1b2949; }
+QHeaderView::section { background:#1b2949; color:#b0bfdc; border:none; padding:10px; font-weight:bold; }
+QProgressBar { background:#263556; border:none; max-height:5px; }
+QProgressBar::chunk { background:#39e5ff; }
+QProgressBar#gpu::chunk { background:#be8aff; }
+"""
+
+
+def build_tray_menu(menu, open_models, settings, quit_tray):
+    menu.addAction("Models…").triggered.connect(lambda: open_models())
+    menu.addAction("Settings…").triggered.connect(settings)
+    menu.addSeparator()
+    menu.addAction("Quit Engine Switcher").triggered.connect(quit_tray)
+
+
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName("Local Models")
@@ -1160,6 +1196,7 @@ def main():
     tray = QSystemTrayIcon(icon, app)
     tray.setToolTip("Local Models — click to switch")
     menu = QMenu()
+    menu.setStyleSheet(MIDNIGHT)
     switcher = QProcess(app)
     stopper = QProcess(app)
     stopper.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
@@ -1299,14 +1336,12 @@ def main():
     stopper.errorOccurred.connect(
         lambda error: tray.showMessage("Local Models", stopper.errorString()))
 
-    def switch(model_id=None):
-        # A second click must not open another competing modal menu.
+    def switch():
+        # KDE may send two Trigger events for a single double-click.
         if switcher.state() != QProcess.ProcessState.NotRunning:
-            tray.showMessage("Local Models", "The model switcher is already open.")
             return
-        args = ["--select", model_id] if model_id else []
         switcher.start("/usr/bin/python3", [
-            str(HOME / ".local/bin/local-model-switcher"), *args])
+            str(HOME / ".local/bin/local-model-switcher")])
 
     def launch(program, arguments):
         if not QProcess.startDetached(program, arguments):
@@ -1503,9 +1538,6 @@ def main():
     # keeps them current without a second timer.
     freevram_state = {"data": None}
 
-    # Menus created on demand (search results) must outlive their popup.
-    menu_keepers = []
-
     def cached_view():
         """Registry rows plus the last asynchronously probed state. This is
         the ONLY input to the menu: opening it never runs systemctl, HTTP or
@@ -1559,26 +1591,6 @@ def main():
             action.triggered.connect(
                 lambda checked=False, mid=entry["id"],
                        text=entry["label"]: request_autocheck(mid, text))
-
-    def search_prompt(models, loaded_ids, favorites, tickets, gate,
-                      secondary_ports):
-        text, ok = QInputDialog.getText(
-            None, "Search models", "Match label, id, engine or alias:")
-        if not ok:
-            return
-        matches = filter_models(models, text)
-        if not matches:
-            notify("Local Models", f'No model matches "{text.strip()}".')
-            return
-        results = QMenu(menu)
-        results.addSection(f'{len(matches)} match(es)')
-        for entry in matches[:15]:
-            add_model_row(results, entry, entry["id"] in loaded_ids,
-                          loaded_ids, favorites, tickets, gate, secondary_ports)
-        menu_keepers.append(results)
-        if len(menu_keepers) > 4:
-            menu_keepers.pop(0)
-        results.popup(QCursor.pos())
 
     def favorite_prompt(models):
         if not models:
@@ -1645,8 +1657,8 @@ def main():
         start_unload(run_alone_plan(entry["id"])[0],
                      f'Run {entry["id"]} alone')
 
-    def populate():
-        menu.clear()
+    def populate(menu):
+        """Build the separate management window from the cached observation."""
         models, loaded_ids, data = cached_view()
         favorites = load_favorites()
         tickets, pending = read_queue()
@@ -1672,6 +1684,7 @@ def main():
         header_text = (format_header(state) if data is not None
                        else "Local Models — reading state…")
         header_text = append_gate_header(header_text, None, admission)
+        menu.addSection("Running now")
         header = menu.addAction(header_text)
         header.setEnabled(False)
         header_font = header.font()
@@ -1682,12 +1695,9 @@ def main():
                           "local-admit control API. Opening the menu never "
                           "blocks on these.")
         gate = gate_fields(None, admission)
-        running, pinned, groups = ordered_model_sections(
+        running, _, _ = ordered_model_sections(
             models, loaded_ids, favorites)
         menu.addSeparator()
-        # ES3 order: current workloads first (deferred waits, discovered
-        # engines, residents), then pinned/search, then Teams and memory.
-        menu.addSection("Running now")
         if pending:
             for ticket in tickets:
                 if ticket.get("status") not in {"queued", "running"}:
@@ -1746,18 +1756,7 @@ def main():
         if not running and not discovered and not pending:
             menu.addAction("Nothing loaded — all models idle").setEnabled(False)
         menu.addSeparator()
-        menu.addSection("Pinned")
-        for entry in pinned:
-            add_model_row(menu, entry, False, loaded_ids, favorites, tickets,
-                          gate, secondary_ports)
-        if not pinned:
-            menu.addAction("No pinned models").setEnabled(False)
-        search_row = menu.addAction("Search models…")
-        search_row.setToolTip("Filter by label, id, engine or alias "
-                              "(the menu itself stays responsive).")
-        search_row.triggered.connect(
-            lambda checked=False: search_prompt(
-                models, loaded_ids, favorites, tickets, gate, secondary_ports))
+        menu.addSection("Preferences")
         menu.addAction("Pin or unpin a model…").triggered.connect(
             lambda checked=False: favorite_prompt(models))
         menu.addSeparator()
@@ -1782,17 +1781,6 @@ def main():
         errors_menu.addSeparator()
         errors_menu.addAction("Open tray log").triggered.connect(
             lambda: launch("/usr/bin/xdg-open", [str(TRAY_LOG)]))
-        menu.addSeparator()
-        # Remaining models, grouped by engine (loaded and pinned rows are
-        # already above, so nothing is listed twice).
-        if groups:
-            for engine_label, entries in groups:
-                menu.addSection(engine_label)
-                for entry in entries:
-                    add_model_row(menu, entry, False, loaded_ids, favorites,
-                                  tickets, gate, secondary_ports)
-        elif not models:
-            menu.addAction("Model list unavailable").setEnabled(False)
         menu.addSeparator()
         # Free VRAM: what outside the managed models holds VRAM right now.
         # Rows come from the cached probe, so they never block the menu.
@@ -1819,6 +1807,7 @@ def main():
         refresh_now.triggered.connect(lambda checked=False: refresh_tooltip())
         menu.addSeparator()
         # ES3 explicit manual actions, never hidden behind a row click.
+        menu.addSection("Tools")
         actions_menu = menu.addMenu("Model actions")
         actions_menu.addAction("Switch to a model…").triggered.connect(
             lambda checked=False: switch_prompt(models, loaded_ids))
@@ -1832,7 +1821,6 @@ def main():
         unload.setToolTip("Free local-model, ComfyUI and Maestro model memory; busy jobs are skipped")
         unload.triggered.connect(unload_all)
         menu.addSeparator()
-        menu.addAction("Models list…").triggered.connect(lambda: switch())
         menu.addAction("Capacity / resources…").triggered.connect(
             lambda: launch("/usr/bin/konsole", [
                 "--hold", "-e", LOCAL_MODEL, "capacity"]))
@@ -1842,9 +1830,36 @@ def main():
             lambda: launch("/usr/bin/konsole", [
                 "--hold", "-e", "/usr/bin/watch", "--interval", "5", "--no-title",
                 str(HOME / ".local/bin/local-model"), "status"]))
-        menu.addSeparator()
-        menu.addAction("Hide tray icon (models keep running)").triggered.connect(
-            lambda checked=False: hide_tray())
+
+    def settings():
+        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QTabWidget, QWidget, QToolButton, QScrollArea
+        dialog = QDialog()
+        dialog.setWindowTitle("Engine Switcher · Settings and tools")
+        dialog.resize(720, 510)
+        dialog.setStyleSheet(MIDNIGHT)
+        tabs = QTabWidget()
+        QVBoxLayout(dialog).addWidget(tabs)
+        actions = QMenu(dialog)
+        populate(actions)
+        group = None
+        for action in actions.actions():
+            if action.isSeparator():
+                if not action.text():
+                    continue
+                page = QWidget()
+                group = QVBoxLayout(page)
+                group.setAlignment(Qt.AlignmentFlag.AlignTop)
+                scroll = QScrollArea()
+                scroll.setWidgetResizable(True)
+                scroll.setWidget(page)
+                tabs.addTab(scroll, action.text())
+                continue
+            button = QToolButton()
+            button.setDefaultAction(action)
+            if action.menu():
+                button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            group.addWidget(button)
+        dialog.exec()
 
     def switch_prompt(models, loaded_ids):
         targets = [m for m in models
@@ -1855,11 +1870,19 @@ def main():
             return
         request_autocheck(entry["id"], entry["label"])
 
-    menu.aboutToShow.connect(populate)
+    build_tray_menu(menu, switch, settings, hide_tray)
+    def refresh_view():
+        request_units([m.get("unit") for m in registry_models(load_json(REGISTRY) or {})])
+        refresh_tooltip()
+
+    menu.aboutToShow.connect(refresh_view)
     tray.setContextMenu(menu)
-    tray.activated.connect(
-        lambda reason: menu.popup(QCursor.pos())
-        if reason == QSystemTrayIcon.ActivationReason.Trigger else None)
+    def activate(reason):
+        if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                      QSystemTrayIcon.ActivationReason.DoubleClick):
+            switch()
+
+    tray.activated.connect(activate)
     tray.show()
     return app.exec()
 

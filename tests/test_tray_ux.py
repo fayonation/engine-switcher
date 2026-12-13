@@ -434,13 +434,25 @@ class NoBlockingProbeTests(unittest.TestCase):
         self.assertIn("request_units(", source)
         self.assertIn("request_autocheck(", source)
 
-    def test_es3_menu_order_in_source(self):
-        source = inspect.getsource(tray.main)
-        populate = source[source.index("def populate("):]
-        order = ["Running now", "Pinned", "Search models…", "Teams…",
-                 "Review RAM && VRAM…", "Recent errors"]
-        positions = [populate.index(name) for name in order]
-        self.assertEqual(positions, sorted(positions))
+    def test_tray_routes_to_windows_without_inline_models(self):
+        app = tray.QApplication.instance() or tray.QApplication([])
+        menu = tray.QMenu()
+        calls = []
+        tray.build_tray_menu(menu, lambda: calls.append("models"),
+                            lambda: calls.append("settings"), lambda: calls.append("quit"))
+        actions = [a for a in menu.actions() if not a.isSeparator()]
+        self.assertEqual([a.text() for a in actions], ["Models…", "Settings…", "Quit Engine Switcher"])
+        for action in actions:
+            self.assertIsNone(action.menu())
+            action.trigger()
+        self.assertEqual(calls, ["models", "settings", "quit"])
+
+    def test_ram_distinguishes_live_estimate_and_unknown(self):
+        entry = {"ram_mib": 2048}
+        self.assertEqual(switcher.memory_cell(entry, "ram_mib", 1536).text(), "1.5")
+        self.assertEqual(switcher.memory_cell(entry, "ram_mib").text(), "≈ 2.0")
+        self.assertEqual(switcher.memory_cell({}, "ram_mib").text(), "—")
+        self.assertLess(switcher.Metric(9), switcher.Metric(100))
 
     def test_explicit_manual_actions_are_present(self):
         source = inspect.getsource(tray.main)

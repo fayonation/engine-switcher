@@ -8,11 +8,12 @@ from pathlib import Path
 import re
 import sys
 
-from PyQt6.QtCore import QProcess, Qt
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import QProcess, Qt, QTimer
+from PyQt6.QtGui import QColor, QIcon
 from PyQt6.QtWidgets import (
-    QApplication, QDialog, QDialogButtonBox, QLabel, QListWidget,
-    QListWidgetItem, QMessageBox, QVBoxLayout,
+    QApplication, QDialog, QLabel, QLineEdit, QComboBox, QPushButton,
+    QTableWidget, QTableWidgetItem, QHBoxLayout, QHeaderView, QAbstractItemView,
+    QMessageBox, QVBoxLayout, QMenu, QProgressBar,
 )
 
 
@@ -154,6 +155,30 @@ def ask_make_room(explanation, offer, parent=None):
                 and box.clickedButton() == make_button)
 
 
+class Metric(QTableWidgetItem):
+    def __init__(self, value, *, estimate=False, tokens=False):
+        self.value = value if isinstance(value, (float, int)) and value > 0 else None
+        text = "—"
+        if self.value is not None:
+            text = f"{value:,}" if tokens else f"{value:,.1f}"
+            if estimate:
+                text = "≈ " + text
+        super().__init__(text)
+        self.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def __lt__(self, other):
+        return (self.value or -1) < (other.value or -1)
+
+
+def memory_cell(entry, key, current=None):
+    mib = current if current is not None else entry.get(key)
+    cell = Metric(mib / 1024 if isinstance(mib, (int, float)) else None,
+                  estimate=current is None)
+    cell.setToolTip("Live service memory, including file cache" if current is not None
+                    else "Registry estimate, not live usage" if cell.value else "Not measured")
+    return cell
+
+
 def main():
     app = QApplication(sys.argv)
     app.setDesktopFileName("local-inference-switch")
@@ -168,9 +193,7 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         QMessageBox.critical(None, "Local Models", f"Cannot read model list: {exc}")
         return 1
-    # The tray's pure helpers give every row the same engine/port/context
-    # derivation the menu header uses; the dialog degrades gracefully
-    # (plain labels, no suffix) if that import ever fails.
+    # Resolve the selected engine profile exactly as the tray does.
     try:
         loader = importlib.machinery.SourceFileLoader(
             "local_model_tray_helpers", str(home / ".local/bin/local-model-tray"))
@@ -179,63 +202,237 @@ def main():
         loader.exec_module(helpers)
     except Exception:
         helpers = None
-    port_state = helpers.read_secondary_ports() if helpers else {}
-
-    def row_suffix(entry):
-        """Engine, effective port and context per row, like the tray header."""
-        if helpers is None:
-            return ""
-        parts = []
-        engine = helpers.choose_engine_label(entry)
-        if isinstance(engine, str) and engine:
-            parts.append(helpers.ENGINE_NAMES.get(engine, engine))
-        port = helpers.effective_row_port(entry, port_state)
-        if isinstance(port, int):
-            parts.append(str(port))
-        context = helpers.model_context(entry)
-        if isinstance(context, int) and context > 0:
-            parts.append(f"{context} ctx")
-        return " — " + " · ".join(parts) if parts else ""
-
-    # Fresh controller observation at dialog open: mark the resident rows.
-    running = set()
-    check = QProcess()
-    check.start(str(home / ".local/bin/local-model"), ["list"])
-    if check.waitForFinished(3000) and check.exitCode() == 0:
-        running = running_ids(
-            bytes(check.readAllStandardOutput()).decode(errors="replace"))
+    app.setStyleSheet(getattr(helpers, "MIDNIGHT", ""))
     dialog = QDialog()
-    dialog.setWindowTitle("Local Models")
-    # Explicit baseline 600 x 400, enlarged 10% in both dimensions.
-    dialog.resize(660, 440)
+    dialog.setWindowTitle("Engine Switcher · Models")
+    dialog.resize(1160, 680)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(QLabel("Double-click a model to switch. Errors are shown; success stays silent."))
-    listing = QListWidget()
-    for entry in entries:
-        label = re.sub(r"\s*\(Basalt default, Strata fallback\)", "", entry.get("label", ""))
-        if entry.get("id") in running:
-            label = "● " + label
-        label += row_suffix(entry)
-        gguf = entry.get("gguf")
-        # A disabled row whose artifact is gone can never load; say so.
-        if entry.get("enabled") is False and isinstance(gguf, str) and gguf \
-                and not Path(gguf).exists():
-            label += " (GGUF removed)"
-        item = QListWidgetItem(label)
-        item.setData(Qt.ItemDataRole.UserRole, entry["id"])
-        item.setToolTip(entry.get("notes", ""))
-        if not entry.get("enabled"):
-            item.setText(item.text() + " [disabled]")
-            item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
-        listing.addItem(item)
-    layout.addWidget(listing)
-    status = QLabel("Switching replaces loaded models. To keep them, choose "
-                    "“Add a model alongside resident…” in the tray menu.")
+    layout.setContentsMargins(26, 22, 26, 22)
+    layout.setSpacing(18)
+    nav = QHBoxLayout()
+    layout.addLayout(nav)
+    icon = QLabel()
+    icon.setPixmap(app.windowIcon().pixmap(38, 38))
+    nav.addWidget(icon)
+    brand = QLabel("Engine Switcher   /   Models")
+    brand.setObjectName("brand")
+    nav.addWidget(brand)
+    nav.addStretch()
+    teams = QPushButton("Teams…")
+    teams.clicked.connect(lambda: QProcess.startDetached(
+        "/usr/bin/python3", [str(home / ".local/bin/local-model-teams")]))
+    nav.addWidget(teams)
+    queue = QPushButton("Queue")
+    tickets = QMenu(queue)
+    queue.setMenu(tickets)
+    nav.addWidget(queue)
+    controls = QHBoxLayout()
+    controls.setSpacing(24)
+    layout.addLayout(controls)
+    meters = {}
+    for key, title in (("ram", "RAM"), ("gpu", "VRAM")):
+        column = QVBoxLayout()
+        label = QLabel(title + " available   —")
+        bar = QProgressBar()
+        bar.setObjectName(key)
+        bar.setAccessibleName(title + " available")
+        bar.setTextVisible(False)
+        bar.setValue(0)
+        column.addWidget(label)
+        column.addWidget(bar)
+        controls.addLayout(column, 1)
+        meters[key] = (title, label, bar)
+    search = QLineEdit()
+    search.setPlaceholderText("Search models…")
+    search.setAccessibleName("Search models")
+    search.setClearButtonEnabled(True)
+    controls.addWidget(search, 1)
+    engines = QComboBox()
+    engines.setAccessibleName("Filter by engine")
+    engines.addItem("All engines")
+    controls.addWidget(engines)
+    listing = QTableWidget(0, 7)
+    listing.setAccessibleName("Models")
+    listing.setHorizontalHeaderLabels(["Model", "Engine", "Context", "tok/s", "RAM GiB", "VRAM GiB", "State"])
+    listing.horizontalHeaderItem(2).setToolTip("Configured context in tokens")
+    listing.verticalHeader().hide()
+    listing.verticalHeader().setDefaultSectionSize(54)
+    listing.setShowGrid(False)
+    listing.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    listing.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+    listing.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    header = listing.horizontalHeader()
+    header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+    for n, width in enumerate([148, 129, 106, 122, 130, 126], 1):
+        listing.setColumnWidth(n, width)
+    layout.addWidget(listing, 1)
+    hint = QLabel("Context in tokens    ·    ≈ Estimate    ·    — Unknown    ·    Speed based on prior measurements    ·    Fit checked before switching")
+    hint.setObjectName("hint")
+    layout.addWidget(hint)
+    footer = QHBoxLayout()
+    layout.addLayout(footer)
+    status = QLabel()
+    status.setTextFormat(Qt.TextFormat.PlainText)
     status.setWordWrap(True)
-    layout.addWidget(status)
-    buttons = QDialogButtonBox(
-        QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    layout.addWidget(buttons)
+    footer.addWidget(status, 1)
+    details = QPushButton("Details")
+    buttons = QPushButton("Switch model")
+    buttons.setObjectName("primary")
+    footer.addWidget(details)
+    footer.addWidget(buttons)
+    for button in dialog.findChildren(QPushButton):
+        button.setAutoDefault(False)
+    running = set()
+    favorites = helpers.load_favorites() if helpers else []
+    for entry in entries:
+        row = listing.rowCount()
+        listing.insertRow(row)
+        mid = entry["id"]
+        label = re.sub(r"\s*\(Basalt default, Strata fallback\)", "", entry.get("label") or mid)
+        name = QTableWidgetItem(("★  " if mid in favorites else "") + label)
+        font = name.font()
+        font.setBold(True)
+        name.setFont(font)
+        name.setData(Qt.ItemDataRole.UserRole, mid)
+        name.setToolTip(label + "\n" + mid)
+        engine = helpers.choose_engine_label(entry) if helpers else entry.get("engine")
+        engine = (helpers.ENGINE_NAMES.get(engine, engine) if helpers else engine) or "—"
+        if engines.findText(engine) < 0:
+            engines.addItem(engine)
+        ctx = (helpers.model_context(entry) if helpers else None) or entry.get("context")
+        cells = [name, QTableWidgetItem(engine), Metric(ctx, tokens=True),
+                 Metric(entry.get("measured_tok_s"), estimate=True),
+                 memory_cell(entry, "ram_mib"), memory_cell(entry, "vram_mib"),
+                 QTableWidgetItem("Checking…" if entry.get("enabled") else "Disabled")]
+        for col, cell in enumerate(cells):
+            listing.setItem(row, col, cell)
+    listing.sortItems(0, Qt.SortOrder.AscendingOrder)
+    listing.setSortingEnabled(True)
+
+    def row_id(row):
+        return listing.item(row, 0).data(Qt.ItemDataRole.UserRole)
+
+    def current():
+        row = listing.currentRow()
+        return row_id(row) if row >= 0 and not listing.isRowHidden(row) else None
+
+    def selection():
+        mid = current()
+        details.setEnabled(bool(mid))
+        buttons.setEnabled(bool(mid and models[mid].get("enabled") and
+                                process.state() == QProcess.ProcessState.NotRunning))
+        buttons.setText("Unload" if mid in running else "Switch model")
+        status.setText("Select a model" if not mid else
+                       "Disabled · check model files in Details" if not models[mid].get("enabled") else
+                       "Running · unload this model only" if mid in running else
+                       "Switching replaces the currently loaded models." if running else
+                       "Switching replaces any loaded models.")
+
+    def filter_rows():
+        query = search.text().casefold().strip()
+        for row in range(listing.rowCount()):
+            engine = listing.item(row, 1).text()
+            text = f"{row_id(row)} {listing.item(row, 0).text()} {engine}"
+            listing.setRowHidden(row, query not in text.casefold() or
+                                 bool(engines.currentIndex() and engines.currentText() != engine))
+        if not current():
+            listing.setCurrentCell(-1, -1)
+        selection()
+
+    def show_details():
+        mid = current()
+        if mid:
+            entry = models[mid]
+            box = QMessageBox(dialog)
+            box.setWindowTitle("Model details")
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.setText(mid + "\n\n" + str(entry.get("notes") or "") +
+                        "\n" + str(entry.get("gguf") or ""))
+            box.exec()
+
+    def refresh_queue():
+        tickets.clear()
+        pending = helpers.read_queue()[1] if helpers else []
+        queue.setText(f"Queue  {len(pending)}")
+        for ticket in pending:
+            action = tickets.addAction(f"{ticket.get('model')} · {ticket.get('status')}")
+            action.setEnabled(False)
+        if not pending:
+            tickets.addAction("No pending loads").setEnabled(False)
+
+    capacity = QProcess(dialog)
+    usage = QProcess(dialog)
+    controller = str(home / ".local/bin/local-model")
+
+    def refresh():
+        if any(p.state() != QProcess.ProcessState.NotRunning for p in (capacity, usage, process)):
+            return
+        capacity.start(controller, ["capacity", "--json"])
+
+    def show_memory():
+        output = bytes(usage.readAllStandardOutput()).decode(errors="replace") if usage.isOpen() else ""
+        observed = {}
+        for block in output.split("\n\n"):
+            fields = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            value = fields.get("MemoryCurrent", "")
+            if value.isdigit() and 0 < int(value) < 2**63:
+                observed[fields.get("Id")] = int(value) / 2**20
+        listing.setSortingEnabled(False)
+        for row in range(listing.rowCount()):
+            entry = models[row_id(row)]
+            current_mib = observed.get(entry.get("unit")) if entry["id"] in running else None
+            listing.setItem(row, 4, memory_cell(entry, "ram_mib", current_mib))
+        listing.setSortingEnabled(True)
+
+    def show_capacity():
+        try:
+            snap = json.loads(bytes(capacity.readAllStandardOutput()))
+        except ValueError:
+            snap = {}
+        for key, (title, label, bar) in meters.items():
+            info = snap.get(key) or {}
+            free = info.get("available_mib" if key == "ram" else "free_mib")
+            total = info.get("total_mib")
+            if total and free is not None:
+                label.setText(f"{title} available   {free/1024:.1f} / {total/1024:.1f} GiB")
+                bar.setValue(round(free * 100 / total))
+            else:
+                label.setText(title + " unavailable")
+                bar.setValue(0)
+        running.clear()
+        running.update(r["id"] for r in snap.get("residents", []) if r.get("id") in models)
+        units = []
+        listing.setSortingEnabled(False)
+        for row in range(listing.rowCount()):
+            mid = row_id(row)
+            entry = models[mid]
+            state = "Idle" if "residents" in snap else "Unknown"
+            if mid in running:
+                state = "Running"
+                if entry.get("unit"):
+                    units.append(entry["unit"])
+            elif not entry.get("enabled"):
+                state = "Disabled"
+            cell = listing.item(row, 6)
+            cell.setText(state)
+            cell.setForeground(QColor("#8dffe1" if state == "Running" else "#b0bfdc"))
+        listing.setSortingEnabled(True)
+        if units:
+            usage.start("systemctl", ["--user", "show", "-p", "Id,MemoryCurrent", "--", *units])
+        else:
+            show_memory()
+        if listing.isEnabled():
+            selection()
+
+    usage.finished.connect(show_memory)
+    capacity.finished.connect(show_capacity)
+    timer = QTimer(dialog)
+    timer.timeout.connect(refresh)
+    details.clicked.connect(show_details)
+    tickets.aboutToShow.connect(refresh_queue)
+    search.textChanged.connect(filter_rows)
+    engines.currentIndexChanged.connect(filter_rows)
+    listing.currentCellChanged.connect(selection)
     process = QProcess(app)
     process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
     direct = len(sys.argv) == 3 and sys.argv[1] == "--select"
@@ -356,9 +553,19 @@ def main():
         process.start(str(home / ".local/bin/local-model"), arguments)
 
     def selected():
-        item = listing.currentItem()
-        if item and item.flags() & Qt.ItemFlag.ItemIsEnabled:
-            start(item.data(Qt.ItemDataRole.UserRole))
+        mid = current()
+        if not mid or not buttons.isEnabled():
+            return
+        if mid in running:
+            if QMessageBox.question(dialog, "Unload model", f"Unload {mid}?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes:
+                listing.setEnabled(False)
+                buttons.setEnabled(False)
+                status.setText("Unloading…")
+                process.start(controller, ["stop", mid, "--yes"])
+        else:
+            start(mid)
 
     process.finished.connect(finished)
     process.readyReadStandardOutput.connect(
@@ -367,19 +574,27 @@ def main():
         lambda error: (QMessageBox.critical(None, "Model switch failed",
                                           process.errorString()), app.quit())
         if error == QProcess.ProcessError.FailedToStart else None)
-    listing.itemDoubleClicked.connect(lambda item: selected())
-    buttons.accepted.connect(selected)
-    buttons.rejected.connect(dialog.reject)
+    listing.cellDoubleClicked.connect(lambda row, col: selected())
+    buttons.clicked.connect(selected)
     dialog.rejected.connect(
         lambda: app.quit()
         if process.state() == QProcess.ProcessState.NotRunning else dialog.hide())
     app.setQuitOnLastWindowClosed(False)
     if direct:
-        from PyQt6.QtCore import QTimer
         QTimer.singleShot(0, lambda: start(sys.argv[2]))
     else:
+        selection()
+        refresh_queue()
+        search.setFocus()
         dialog.show()
-    return app.exec()
+        refresh()
+        timer.start(12000)
+    result = app.exec()
+    for probe in (usage, capacity):
+        if probe.state() != QProcess.ProcessState.NotRunning:
+            probe.kill()
+            probe.waitForFinished(1000)
+    return result
 
 
 if __name__ == "__main__":
