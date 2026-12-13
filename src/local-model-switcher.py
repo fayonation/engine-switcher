@@ -170,6 +170,39 @@ class Metric(QTableWidgetItem):
         return (self.value or -1) < (other.value or -1)
 
 
+class Count(QTableWidgetItem):
+    """Integer cell (parallel slots) that sorts numerically, — when unknown."""
+    def __init__(self, value):
+        self.value = value if isinstance(value, int) and value > 0 else None
+        super().__init__("—" if self.value is None else str(self.value))
+        self.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+
+    def __lt__(self, other):
+        return (self.value or -1) < (other.value or -1)
+
+
+def declared_slots(entry):
+    """Parallel requests a model serves by configuration, None when silent.
+
+    Priority: explicit registry `slots`, the llama-server `--parallel N`
+    argument, then the llama.cpp default of 1. Other engines declare nothing;
+    the live /slots count (capacity snapshot) fills the cell while running.
+    """
+    slots = entry.get("slots")
+    if isinstance(slots, int) and slots > 0:
+        return slots
+    args = entry.get("args") or []
+    for i, arg in enumerate(args):
+        if arg == "--parallel" and i + 1 < len(args):
+            try:
+                return max(1, int(args[i + 1]))
+            except ValueError:
+                return None
+    if entry.get("engine") == "llama.cpp":
+        return 1
+    return None
+
+
 def memory_cell(entry, key, current=None):
     mib = current if current is not None else entry.get(key)
     cell = Metric(mib / 1024 if isinstance(mib, (int, float)) else None,
@@ -261,10 +294,11 @@ def main():
     engines.setAccessibleName("Filter by engine")
     engines.addItem("All engines")
     controls.addWidget(engines)
-    listing = QTableWidget(0, 7)
+    listing = QTableWidget(0, 8)
     listing.setAccessibleName("Models")
-    listing.setHorizontalHeaderLabels(["Model", "Engine", "Context", "tok/s", "RAM GiB", "VRAM GiB", "State"])
+    listing.setHorizontalHeaderLabels(["Model", "Engine", "Context", "tok/s", "RAM GiB", "VRAM GiB", "Slots", "State"])
     listing.horizontalHeaderItem(2).setToolTip("Configured context in tokens")
+    listing.horizontalHeaderItem(6).setToolTip("Parallel requests (agents) the model serves. Live count while running, configured value otherwise")
     listing.verticalHeader().hide()
     listing.verticalHeader().setDefaultSectionSize(54)
     listing.setShowGrid(False)
@@ -273,10 +307,10 @@ def main():
     listing.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
     header = listing.horizontalHeader()
     header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-    for n, width in enumerate([148, 129, 106, 122, 130, 126], 1):
+    for n, width in enumerate([148, 129, 106, 122, 130, 92, 126], 1):
         listing.setColumnWidth(n, width)
     layout.addWidget(listing, 1)
-    hint = QLabel("Context in tokens    ·    ≈ Estimate    ·    — Unknown    ·    Speed: observed under live load when running, ≈ prior benchmark otherwise    ·    Fit checked before switching")
+    hint = QLabel("Slots = parallel agents a model serves    ·    Context in tokens    ·    ≈ Estimate    ·    — Unknown    ·    Speed: observed under live load when running, ≈ prior benchmark otherwise    ·    Fit checked before switching")
     hint.setObjectName("hint")
     layout.addWidget(hint)
     footer = QHBoxLayout()
@@ -314,9 +348,14 @@ def main():
             tok_s, tok_estimate, tok_tip = speeds.display(entry, {}, False)
         else:
             tok_s, tok_estimate, tok_tip = entry.get("measured_tok_s"), True, None
+        slots_cell = Count(declared_slots(entry))
+        slots_cell.setToolTip(
+            "Configured parallel requests" if slots_cell.value
+            else "Engine declares no slots; start the model to read the live count")
         cells = [name, QTableWidgetItem(engine), Metric(ctx, tokens=True),
                  Metric(tok_s, estimate=tok_estimate),
                  memory_cell(entry, "ram_mib"), memory_cell(entry, "vram_mib"),
+                 slots_cell,
                  QTableWidgetItem("Checking…" if entry.get("enabled") else "Disabled")]
         for col, cell in enumerate(cells):
             listing.setItem(row, col, cell)
@@ -417,6 +456,11 @@ def main():
                 bar.setValue(0)
         running.clear()
         running.update(r["id"] for r in snap.get("residents", []) if r.get("id") in models)
+        # Live /slots counts for residents: the engine's own answer on how
+        # many requests it serves at once (llama.cpp, Strata). Absent or
+        # unsupported leaves the configured cell untouched.
+        live_slots = {r["id"]: r.get("live_slots")
+                      for r in snap.get("residents", []) if r.get("id") in models}
         units = []
         # Observed-under-load tok/s from the watcher's sidecar (read fresh
         # each refresh; a missing file or module keeps the benchmark cell).
@@ -432,7 +476,15 @@ def main():
                     units.append(entry["unit"])
             elif not entry.get("enabled"):
                 state = "Disabled"
-            cell = listing.item(row, 6)
+            live = live_slots.get(mid) if mid in running else None
+            live = live if isinstance(live, int) and live > 0 else None
+            slots_cell = Count(live if live is not None else declared_slots(entry))
+            slots_cell.setToolTip(
+                f"Live: the engine serves {live} parallel request(s)" if live is not None
+                else "Configured parallel requests" if slots_cell.value
+                else "Engine declares no slots; start the model to read the live count")
+            listing.setItem(row, 6, slots_cell)
+            cell = listing.item(row, 7)
             cell.setText(state)
             cell.setForeground(QColor("#8dffe1" if state == "Running" else "#b0bfdc"))
             if speeds:

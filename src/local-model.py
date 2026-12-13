@@ -587,6 +587,29 @@ def model_health_ok(model: dict) -> bool:
         return False
 
 
+def live_slots(model: dict) -> int | None:
+    """Concurrency the engine itself reports on /slots (passive read).
+
+    llama.cpp and Strata expose one entry per parallel request slot, which
+    is how many agents may work on the model at once. Any other engine, an
+    unreachable port or an odd response is None — never a fabricated 1.
+    """
+    if model.get("engine") not in {"llama.cpp", "strata"}:
+        return None
+    key = backend_key()
+    headers = {"Authorization": f"Bearer {key}"} if key else {}
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{model['port']}/slots", headers=headers)
+        with OPENER.open(req, timeout=2) as response:
+            slots = json.load(response)
+    except (urllib.error.URLError, ValueError, OSError, KeyError, TypeError):
+        return None
+    if not isinstance(slots, list) or not slots:
+        return None
+    return len(slots)
+
+
 def record_active(model_id: str) -> None:
     """Remember the last successfully started model for boot restore."""
     try:
@@ -1885,6 +1908,7 @@ def cmd_capacity(regged: dict, json_mode: bool = False) -> int:
             "vram_mib": int(model.get("vram_mib") or 0),
             "ram_mib": int(model.get("ram_mib") or 0),
             "slots": int(model.get("slots") or 1),
+            "live_slots": live_slots(probe),
             "peak_vram_mib": peak_vram_mib(model),
             "peak_ram_mib": peak_ram_mib(model),
         })

@@ -503,12 +503,15 @@ def build_entries(root: Path, paths: Paths, version: str, desktop_shortcut: bool
             continue
         if source.name.startswith(".env"):
             continue
+        # Preserve the source mode: entrypoints (e.g. admit/client_cli.py,
+        # symlinked as local-admit-client) must stay executable; modules are
+        # 644 in the source tree and stay 644 here.
         add(
             paths.agents / relative,
             "adaptive",
             "adaptive-inference/" + str(relative),
             _read_source(source),
-            0o644,
+            _mode(source) if _mode(source) is not None else 0o644,
         )
 
     for source in sorted(unit_root.iterdir()):

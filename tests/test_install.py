@@ -36,6 +36,7 @@ BIN_NAMES = {
 ADAPTIVE_FILES = {
     "admit/__init__.py",
     "admit/cli.py",
+    "admit/client_cli.py",
     "gpu_gate.py",
     "teamflow/analyze.py",
 }
@@ -136,6 +137,7 @@ def build_source(root: Path) -> None:
     adaptive = {
         "admit/__init__.py": '__version__ = "0.1.0"\n',
         "admit/cli.py": "print('admit cli')\n",
+        "admit/client_cli.py": "#!/usr/bin/env python3\nprint('client cli')\n",
         "gpu_gate.py": "VALUE = 1\n",
         "teamflow/analyze.py": "VALUE = 2\n",
         "teamflow/tasks/task1/sample.py": "VALUE = 3\n",
@@ -144,7 +146,10 @@ def build_source(root: Path) -> None:
         "fixtures/sample.json": "{}\n",
     }
     for name, text in adaptive.items():
-        write(root / "adaptive-inference" / name, text)
+        # Entry points run as commands (symlinked into ~/.local/bin) and are
+        # executable in the source tree; the installer must preserve that.
+        mode = 0o755 if name == "admit/client_cli.py" else 0o644
+        write(root / "adaptive-inference" / name, text, mode)
 
     units = {
         "local-admit.service": ADMIT_UNIT,
@@ -291,7 +296,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(data["schema"], 1)
         self.assertEqual(data["package"], "engine-switcher")
         self.assertEqual(data["version"], "0.1.0")
-        self.assertEqual(len(data["files"]), 22)
+        self.assertEqual(len(data["files"]), 23)
         self.assertTrue(data["created_dirs"])
         for dest, meta in data["files"].items():
             path = Path(dest)
@@ -340,6 +345,14 @@ class InstallerTests(unittest.TestCase):
 
         enabled = self.install("--dry-run", "--no-systemctl", "--enable")
         self.assertIn("skip systemctl --user enable", enabled.stdout)
+
+    def test_adaptive_entrypoints_keep_executable_mode(self) -> None:
+        self.install("--no-systemctl")
+        adaptive = self.home / ".agents" / "scripts" / "adaptive-inference"
+        entrypoint = stat.S_IMODE((adaptive / "admit" / "client_cli.py").stat().st_mode)
+        module = stat.S_IMODE((adaptive / "admit" / "cli.py").stat().st_mode)
+        self.assertEqual(entrypoint, 0o755)
+        self.assertEqual(module, 0o644)
 
     def test_install_layout_icons_idempotent_and_doctor(self) -> None:
         proc = self.install("--no-systemctl")
