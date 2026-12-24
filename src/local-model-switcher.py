@@ -7,8 +7,9 @@ import os
 from pathlib import Path
 import re
 import sys
+from datetime import datetime
 
-from PyQt6.QtCore import QProcess, Qt, QTimer
+from PyQt6.QtCore import QLockFile, QProcess, Qt, QTimer
 from PyQt6.QtGui import QColor, QIcon
 from PyQt6.QtWidgets import (
     QApplication, QDialog, QLabel, QLineEdit, QComboBox, QPushButton,
@@ -51,10 +52,8 @@ def decide_autocheck(check):
     if not isinstance(check, dict):
         return "proceed", ""
     try:
-        shortfall = int(check.get("shortfall") or 0)
+        shortfall = max(0, int(check.get("shortfall") or 0))
         tolerance = max(0, int(check.get("tolerance") or 0))
-        shortfall = max(0, shortfall - tolerance)
-        covers = bool(check.get("covers"))
         model = str(check.get("model") or "model")
         rows = [row for row in (check.get("coverable") or [])
                 if isinstance(row, dict)]
@@ -66,8 +65,16 @@ def decide_autocheck(check):
         return "block", block
     if shortfall <= 0:
         return "proceed", ""
+    if shortfall <= tolerance:
+        # Estimate noise: never park desktop apps for a gap the switch
+        # tolerance already accepts; cmd_switch tries the load and rolls back.
+        return "proceed", ""
     free_rows = [row for row in rows if row.get("guard") is None]
-    if not covers:
+    freeable = sum(int(row.get("mib") or 0) for row in free_rows)
+    unmeasured = any(
+        int(row.get("mib") or 0) <= 0 and row.get("measured") is not True
+        for row in free_rows)
+    if freeable < shortfall and not unmeasured:
         blocked = ", ".join(
             f"{row.get('name')} ({row.get('guard')})" for row in rows
             if row.get("guard") and row.get("name")) \
@@ -78,12 +85,14 @@ def decide_autocheck(check):
             f"VRAM holders are busy ({blocked}); lower the model's context "
             "or close the other apps holding VRAM, then try again.")
         return "block", explanation
-    names = ", ".join(f"{row.get('name')} ({row.get('mib')} MiB)"
-                      for row in free_rows if row.get("name")) \
+    names = ", ".join(
+        f"{row.get('name')} ({row.get('mib')} MiB)"
+        if int(row.get("mib") or 0) > 0 else str(row.get("name"))
+        for row in free_rows if row.get("name")) \
         or "the desktop VRAM holders"
     explanation = (
         f"{model} needs {shortfall} MiB more than will be free. Freeing "
-        f"{names} covers it; they restart automatically after the load.")
+        f"{names} covers it; they close now and reopen automatically after the load.")
     return ("prompt-free" if not others else "prompt-choice"), explanation
 
 
@@ -203,6 +212,140 @@ def declared_slots(entry):
     return None
 
 
+def parse_timestamp(value):
+    """Seconds since epoch for a stored ISO string or numeric timestamp."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            try:
+                return float(text)
+            except ValueError:
+                return None
+    return None
+
+
+def last_used_from_log(path):
+    """Backfill last-used times from successful engine switcher actions."""
+    used = {}
+    try:
+        lines = Path(path).read_text(errors="replace").splitlines()
+    except OSError:
+        return used
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("ok") is not True:
+            continue
+        stamp = event.get("time")
+        when = parse_timestamp(stamp)
+        if when is None:
+            continue
+        action = event.get("action")
+        ids = []
+        if action in {"start", "switch", "add", "team_load", "replace", "run-alone"}:
+            mid = event.get("model")
+            if isinstance(mid, str) and mid:
+                ids = [mid]
+        elif action == "team_up" and isinstance(event.get("members"), list):
+            ids = [m for m in event["members"] if isinstance(m, str) and m]
+        for mid in ids:
+            old = parse_timestamp(used.get(mid))
+            if old is None or when > old:
+                used[mid] = stamp if isinstance(stamp, str) else when
+    return used
+
+
+def load_last_used(state_dir):
+    """Per-model last-used timestamps, falling back to the action log."""
+    state_dir = Path(state_dir)
+    path = state_dir / "last-used.json"
+    used = {}
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        for mid, stamp in data.items():
+            if isinstance(mid, str) and parse_timestamp(stamp) is not None:
+                used[mid] = stamp
+    else:
+        used = last_used_from_log(state_dir / "switch.log")
+    try:
+        active = json.loads((state_dir / "active.json").read_text())
+    except (OSError, ValueError):
+        active = None
+    if isinstance(active, dict):
+        mid, stamp = active.get("id"), active.get("ts")
+        when = parse_timestamp(stamp)
+        if isinstance(mid, str) and mid and when is not None:
+            old = parse_timestamp(used.get(mid))
+            if old is None or when > old:
+                used[mid] = stamp
+    return used
+
+
+def order_entries_by_last_used(entries, last_used):
+    """Most recently used first; never-used models follow alphabetically."""
+    used = last_used if isinstance(last_used, dict) else {}
+
+    def key(entry):
+        mid = entry.get("id") if isinstance(entry, dict) else None
+        when = parse_timestamp(used.get(mid)) if mid else None
+        label = (entry.get("label") or mid or "") if isinstance(entry, dict) else ""
+        return (when is None, -(when or 0.0), label.casefold(), str(mid or ""))
+
+    return sorted(entries, key=key)
+
+
+def format_last_used(value):
+    when = parse_timestamp(value)
+    if when is None:
+        return "Never"
+    try:
+        return datetime.fromtimestamp(when).strftime("%Y-%m-%d %H:%M")
+    except (OverflowError, OSError, ValueError):
+        return "Unknown"
+
+
+def context_preset_items(choices, model_id):
+    """(label, tokens) rows for the next-load context dropdown.
+
+    The first entry is the row default (no --context flag needed) and is
+    labelled as such; an empty/missing option list still gives one disabled
+    placeholder so the control is understandable."""
+    sizes = choices.get(model_id, []) if isinstance(choices, dict) and model_id else []
+    items = []
+    for index, size in enumerate(sizes):
+        if not isinstance(size, int) or size <= 0:
+            continue
+        text = f"{size // 1024}K" if size % 1024 == 0 else f"{size:,}"
+        items.append((text + (" · default" if not index else ""), size))
+    return items or [("Engine default", None)]
+
+
+def ensure_tray(home, runtime):
+    """Restore the tray icon when the desktop picker is launched without it."""
+    home = Path(home)
+    tray = home / ".local/bin/local-model-tray"
+    if not tray.is_file():
+        return False
+    lock = QLockFile(str(Path(runtime) / "local-model-tray.lock"))
+    if not lock.tryLock(0):
+        return False
+    lock.unlock()
+    return QProcess.startDetached(str(tray), [])
+
+
 def memory_cell(entry, key, current=None):
     mib = current if current is not None else entry.get(key)
     cell = Metric(mib / 1024 if isinstance(mib, (int, float)) else None,
@@ -213,11 +356,13 @@ def memory_cell(entry, key, current=None):
 
 
 def main():
+    import local_model_context as context
     app = QApplication(sys.argv)
     app.setDesktopFileName("local-inference-switch")
     app.setWindowIcon(QIcon(str(Path.home() / ".local/share/icons/hicolor/scalable/apps/engine-switcher.svg")))
     home = Path.home()
-    runtime = f"/run/user/{os.getuid()}"
+    direct = len(sys.argv) == 3 and sys.argv[1] == "--select"
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
     os.environ.setdefault("XDG_RUNTIME_DIR", runtime)
     os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
     try:
@@ -226,6 +371,12 @@ def main():
     except (OSError, ValueError, KeyError) as exc:
         QMessageBox.critical(None, "Local Models", f"Cannot read model list: {exc}")
         return 1
+    last_used = load_last_used(home / ".local/state/local-model")
+    if not direct:
+        try:
+            ensure_tray(home, runtime)
+        except Exception:
+            pass
     # Resolve the selected engine profile exactly as the tray does.
     try:
         loader = importlib.machinery.SourceFileLoader(
@@ -248,7 +399,7 @@ def main():
     app.setStyleSheet(getattr(helpers, "MIDNIGHT", ""))
     dialog = QDialog()
     dialog.setWindowTitle("Engine Switcher · Models")
-    dialog.resize(1160, 680)
+    dialog.resize(1200, 760)
     layout = QVBoxLayout(dialog)
     layout.setContentsMargins(26, 22, 26, 22)
     layout.setSpacing(18)
@@ -300,7 +451,7 @@ def main():
     listing = QTableWidget(0, 8)
     listing.setAccessibleName("Models")
     listing.setHorizontalHeaderLabels(["Model", "Engine", "Context", "tok/s", "RAM GiB", "VRAM GiB", "Slots", "State"])
-    listing.horizontalHeaderItem(2).setToolTip("Configured context in tokens")
+    listing.horizontalHeaderItem(2).setToolTip("Default context in tokens. Select a row to change the next load.")
     listing.horizontalHeaderItem(6).setToolTip("Parallel requests (agents) the model serves. Live count while running, configured value otherwise")
     listing.verticalHeader().hide()
     listing.verticalHeader().setDefaultSectionSize(54)
@@ -313,7 +464,22 @@ def main():
     for n, width in enumerate([148, 129, 106, 122, 130, 92, 126], 1):
         listing.setColumnWidth(n, width)
     layout.addWidget(listing, 1)
-    hint = QLabel("Slots = parallel agents a model serves    ·    Context in tokens    ·    ≈ Estimate    ·    — Unknown    ·    Speed: observed under live load when running, ≈ prior benchmark otherwise    ·    Fit checked before switching")
+    planner = QHBoxLayout()
+    planner.addWidget(QLabel("Next load · context"))
+    presets = QComboBox()
+    presets.setAccessibleName("Next load context")
+    presets.setToolTip("One switch only. Smaller contexts can reduce cache use. The original memory budget stays in force.")
+    planner.addWidget(presets)
+    forecast = QLabel()
+    forecast.setWordWrap(True)
+    forecast.setTextFormat(Qt.TextFormat.PlainText)
+    planner.addWidget(forecast, 1)
+    layout.addLayout(planner)
+    planned_id = None
+    available_ram = None
+    choices = {}
+    table_updating = False
+    hint = QLabel("Slots = parallel agents    ·    Context in tokens    ·    Speed: rolling decode or ≈ benchmark    ·    Max: best completed reply (64+ tokens)    ·    — Unknown")
     hint.setObjectName("hint")
     layout.addWidget(hint)
     footer = QHBoxLayout()
@@ -334,22 +500,27 @@ def main():
         button.setAutoDefault(False)
     running = set()
     favorites = helpers.load_favorites() if helpers else []
-    for entry in entries:
+    for entry in order_entries_by_last_used(entries, last_used):
         row = listing.rowCount()
         listing.insertRow(row)
         mid = entry["id"]
+        try:
+            choices[mid] = context.options(entry)
+        except (OSError, KeyError, TypeError, ValueError, IndexError):
+            choices[mid] = []
         label = re.sub(r"\s*\(Basalt default, Strata fallback\)", "", entry.get("label") or mid)
         name = QTableWidgetItem(("★  " if mid in favorites else "") + label)
         font = name.font()
         font.setBold(True)
         name.setFont(font)
         name.setData(Qt.ItemDataRole.UserRole, mid)
-        name.setToolTip(label + "\n" + mid)
+        name.setToolTip(label + "\n" + mid + "\nLast used: " +
+                        format_last_used(last_used.get(mid)))
         engine = helpers.choose_engine_label(entry) if helpers else entry.get("engine")
         engine = (helpers.ENGINE_NAMES.get(engine, engine) if helpers else engine) or "—"
         if engines.findText(engine) < 0:
             engines.addItem(engine)
-        ctx = (helpers.model_context(entry) if helpers else None) or entry.get("context")
+        ctx = choices[mid][0] if choices[mid] else (helpers.model_context(entry) if helpers else None) or entry.get("context")
         if speeds:
             tok_s, tok_estimate, tok_tip = speeds.display(entry, {}, False)
         else:
@@ -367,7 +538,9 @@ def main():
             listing.setItem(row, col, cell)
         if tok_tip:
             listing.item(row, 3).setToolTip(tok_tip)
-    listing.sortItems(0, Qt.SortOrder.AscendingOrder)
+    listing.horizontalHeaderItem(0).setToolTip(
+        "Most recently used models first; click a header to sort")
+    header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
     listing.setSortingEnabled(True)
 
     def row_id(row):
@@ -377,8 +550,38 @@ def main():
         row = listing.currentRow()
         return row_id(row) if row >= 0 and not listing.isRowHidden(row) else None
 
+    def update_preview():
+        if not planned_id:
+            forecast.setText("Select a model to compare context sizes and memory.")
+        elif planned_id in running:
+            if presets.currentIndex() > 0:
+                forecast.setText(f"Running · unload, then Switch to reload at {presets.currentText()}.")
+            else:
+                forecast.setText("Running · context applies on the next load after unload.")
+        else:
+            try:
+                forecast.setText(context.preview(models[planned_id], presets.currentData(), available_ram))
+            except (OSError, KeyError, TypeError, ValueError, AttributeError):
+                forecast.setText("Context preview unavailable")
+
+    presets.currentIndexChanged.connect(update_preview)
+
     def selection():
+        nonlocal planned_id
+        if table_updating:
+            return
         mid = current()
+        if mid != planned_id:
+            planned_id = mid
+            presets.blockSignals(True)
+            presets.clear()
+            for text, size in context_preset_items(choices, mid):
+                presets.addItem(text, size)
+            presets.blockSignals(False)
+        # Context is chosen for the next load; allow choosing while running
+        # so the owner can pick a size, unload, then Switch at that size.
+        presets.setEnabled(bool(mid and models[mid].get("enabled")
+                                and presets.count() > 1 and listing.isEnabled()))
         details.setEnabled(bool(mid))
         buttons.setEnabled(bool(mid and models[mid].get("enabled") and
                                 process.state() == QProcess.ProcessState.NotRunning))
@@ -388,6 +591,43 @@ def main():
                        "Running · unload this model only" if mid in running else
                        "Switching replaces the currently loaded models." if running else
                        "Switching replaces any loaded models.")
+        update_preview()
+
+    def begin_table_update():
+        nonlocal table_updating
+        if table_updating:
+            return None
+        selected = current()
+        col = header.sortIndicatorSection()
+        order = header.sortIndicatorOrder()
+        sorting = listing.isSortingEnabled()
+        table_updating = True
+        if sorting:
+            listing.setSortingEnabled(False)
+        return selected, col, order, sorting
+
+    def restore_selection(selected):
+        if not selected:
+            return
+        for row in range(listing.rowCount()):
+            if row_id(row) == selected:
+                listing.setCurrentCell(row, max(0, listing.currentColumn()))
+                return
+
+    def end_table_update(token):
+        nonlocal table_updating
+        if token is None:
+            return
+        selected, col, order, sorting = token
+        try:
+            if sorting:
+                listing.setSortingEnabled(True)
+                if col >= 0:
+                    listing.sortItems(col, order)
+            restore_selection(selected)
+        finally:
+            table_updating = False
+            selection()
 
     def filter_rows():
         query = search.text().casefold().strip()
@@ -438,18 +678,24 @@ def main():
             value = fields.get("MemoryCurrent", "")
             if value.isdigit() and 0 < int(value) < 2**63:
                 observed[fields.get("Id")] = int(value) / 2**20
-        listing.setSortingEnabled(False)
-        for row in range(listing.rowCount()):
-            entry = models[row_id(row)]
-            current_mib = observed.get(entry.get("unit")) if entry["id"] in running else None
-            listing.setItem(row, 4, memory_cell(entry, "ram_mib", current_mib))
-        listing.setSortingEnabled(True)
+        token = begin_table_update()
+        try:
+            for row in range(listing.rowCount()):
+                entry = models[row_id(row)]
+                current_mib = observed.get(entry.get("unit")) if entry["id"] in running else None
+                listing.setItem(row, 4, memory_cell(entry, "ram_mib", current_mib))
+        finally:
+            end_table_update(token)
 
     def show_capacity():
+        nonlocal available_ram
         try:
             snap = json.loads(bytes(capacity.readAllStandardOutput()))
         except ValueError:
             snap = {}
+        free_ram = snap.get("effective_available_mib")
+        reserve = (snap.get("reserve") or {}).get("ram_mib")
+        available_ram = free_ram - reserve if free_ram is not None and reserve is not None else None
         for key, (title, label, bar) in meters.items():
             info = snap.get(key) or {}
             free = info.get("available_mib" if key == "ram" else "free_mib")
@@ -471,40 +717,46 @@ def main():
         # Observed-under-load tok/s from the watcher's sidecar (read fresh
         # each refresh; a missing file or module keeps the benchmark cell).
         doc = speeds.load() if speeds else {"models": {}}
-        listing.setSortingEnabled(False)
-        for row in range(listing.rowCount()):
-            mid = row_id(row)
-            entry = models[mid]
-            state = "Idle" if "residents" in snap else "Unknown"
-            if mid in running:
-                state = "Running"
-                if entry.get("unit"):
-                    units.append(entry["unit"])
-            elif not entry.get("enabled"):
-                state = "Disabled"
-            live = live_slots.get(mid) if mid in running else None
-            live = live if isinstance(live, int) and live > 0 else None
-            slots_cell = Count(live if live is not None else declared_slots(entry))
-            slots_cell.setToolTip(
-                f"Live: the engine serves {live} parallel request(s)" if live is not None
-                else "Configured parallel requests" if slots_cell.value
-                else "Engine declares no slots; start the model to read the live count")
-            listing.setItem(row, 6, slots_cell)
-            cell = listing.item(row, 7)
-            cell.setText(state)
-            cell.setForeground(QColor("#8dffe1" if state == "Running" else "#b0bfdc"))
-            if speeds:
-                tok_s, tok_estimate, tok_tip = speeds.display(entry, doc, mid in running)
-                tok_cell = Metric(tok_s, estimate=tok_estimate)
-                tok_cell.setToolTip(tok_tip)
-                listing.setItem(row, 3, tok_cell)
-        listing.setSortingEnabled(True)
+        peaks = speeds.load(speeds.peak_path())["models"] if speeds and hasattr(speeds, "peak_path") else {}
+        token = begin_table_update()
+        try:
+            for row in range(listing.rowCount()):
+                mid = row_id(row)
+                entry = models[mid]
+                state = "Idle" if "residents" in snap else "Unknown"
+                if mid in running:
+                    state = "Running"
+                    if entry.get("unit"):
+                        units.append(entry["unit"])
+                elif not entry.get("enabled"):
+                    state = "Disabled"
+                live = live_slots.get(mid) if mid in running else None
+                live = live if isinstance(live, int) and live > 0 else None
+                slots_cell = Count(live if live is not None else declared_slots(entry))
+                slots_cell.setToolTip(
+                    f"Live: the engine serves {live} parallel request(s)" if live is not None
+                    else "Configured parallel requests" if slots_cell.value
+                    else "Engine declares no slots; start the model to read the live count")
+                listing.setItem(row, 6, slots_cell)
+                cell = listing.item(row, 7)
+                cell.setText(state)
+                cell.setForeground(QColor("#8dffe1" if state == "Running" else "#b0bfdc"))
+                if speeds:
+                    tok_s, tok_estimate, tok_tip = speeds.display(entry, doc, mid in running)
+                    tok_cell = Metric(tok_s, estimate=tok_estimate)
+                    peak = peaks.get(mid)
+                    if isinstance(peak, dict) and isinstance(peak.get("tps"), (float, int)):
+                        tok_cell.setText(f'{tok_cell.text()}\nMax {peak["tps"]:.1f}')
+                        tok_tip += (f'\nPeak decode: {peak["tps"]:.1f} tok/s · '
+                                    f'{peak.get("tokens")} tokens · {peak.get("engine")}')
+                    tok_cell.setToolTip(tok_tip)
+                    listing.setItem(row, 3, tok_cell)
+        finally:
+            end_table_update(token)
         if units:
             usage.start("systemctl", ["--user", "show", "-p", "Id,MemoryCurrent", "--", *units])
         else:
             show_memory()
-        if listing.isEnabled():
-            selection()
 
     usage.finished.connect(show_memory)
     capacity.finished.connect(show_capacity)
@@ -517,7 +769,6 @@ def main():
     listing.currentCellChanged.connect(selection)
     process = QProcess(app)
     process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
-    direct = len(sys.argv) == 3 and sys.argv[1] == "--select"
     output = bytearray()
 
     def finished(code, exit_status):
@@ -562,6 +813,19 @@ def main():
             if not dialog.isVisible():
                 app.quit()
             return
+        if process.arguments()[:1] == ["stop"] and dialog.isVisible():
+            # Keep the window open after unloading the selected resident so
+            # the owner can pick a next-load context and press Switch again
+            # without losing the dropdown choice.
+            if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
+                QMessageBox.critical(dialog, "Unload failed",
+                                     output.decode(errors="replace")[-6000:]
+                                     or process.errorString())
+            output.clear()
+            listing.setEnabled(True)
+            selection()
+            refresh()
+            return
         if code != 0 or exit_status != QProcess.ExitStatus.NormalExit:
             QMessageBox.critical(dialog if dialog.isVisible() else None,
                                  "Model switch failed",
@@ -589,31 +853,6 @@ def main():
         except ValueError:
             return None
 
-    def ask_free_and_load(explanation):
-        """Recommendation-first three-button dialog (WI-3).
-
-        Returns "free" (switch with --free-vram), "plain" (switch without it;
-        the controller may refuse with its printed self-service hint) or
-        "cancel" (nothing happens).
-        """
-        box = QMessageBox(dialog if dialog.isVisible() else None)
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setWindowTitle("VRAM check")
-        box.setText(explanation)
-        free_button = box.addButton("Free & load (recommended)",
-                                    QMessageBox.ButtonRole.AcceptRole)
-        box.addButton("Load without freeing",
-                      QMessageBox.ButtonRole.ActionRole)
-        cancel_button = box.addButton("Cancel",
-                                      QMessageBox.ButtonRole.RejectRole)
-        box.setDefaultButton(free_button)
-        box.exec()
-        if box.clickedButton() is cancel_button:
-            return "cancel"
-        if box.clickedButton() is free_button:
-            return "free"
-        return "plain"
-
     def start(model_id):
         if process.state() != QProcess.ProcessState.NotRunning:
             return
@@ -623,6 +862,7 @@ def main():
                 app.quit()
             return
         flags = []
+        chosen = presets.currentData() if not direct and planned_id == model_id and presets.currentIndex() > 0 else None
         # Re-read observed controller state now, not when the menu was opened.
         check = QProcess()
         check.start(str(home / ".local/bin/local-model"), ["list"])
@@ -660,18 +900,17 @@ def main():
                 return
             relief = True
         if decision in ("prompt-choice", "prompt-free"):
-            answer = ask_free_and_load(explanation)
-            if answer == "cancel":
-                if direct:
-                    app.quit()
-                return
-            if answer == "free":
-                flags.append("--free-vram")
+            # Owner decision 2026-12-14: one click makes room automatically;
+            # approved apps close now and reopen after the model is up.
+            flags.append("--free-vram")
         listing.setEnabled(False)
         buttons.setEnabled(False)
         status.setText(f"Switching to {models[model_id].get('label', model_id)}…")
         arguments = (make_room_arguments(model_id, flags) if relief
                      else ["switch", model_id, "--yes", *flags])
+        if chosen:
+            arguments.append(f"--context={chosen}")
+        presets.setEnabled(False)
         process.start(str(home / ".local/bin/local-model"), arguments)
 
     def selected():
@@ -734,6 +973,8 @@ def main():
         refresh_queue()
         search.setFocus()
         dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
         refresh()
         timer.start(12000)
     result = app.exec()

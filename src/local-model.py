@@ -39,6 +39,7 @@ import json
 import math
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -62,6 +63,7 @@ LOCK = STATE_DIR / "lock"
 LOCK_WAIT_S = float(os.environ.get("LOCAL_MODEL_LOCK_WAIT_S", "20"))
 NGLOVERRIDE = STATE_DIR / "args-override.json"
 ACTIVE = STATE_DIR / "active.json"
+LAST_USED = STATE_DIR / "last-used.json"
 RESERVATIONS = STATE_DIR / "reservations.json"
 # Multi-load (owner-approved option B): the primary resident keeps its
 # registry port (18080); each added resident gets the lowest free secondary
@@ -182,6 +184,20 @@ FREEVRAM_UNITS = {
     "sunshine": {"unit": "app-dev.lizardbyte.app.Sunshine.service"},
     "hex": {"unit": "hex.service"},
 }
+# Owner decision 2026-12-14: one-button "Free & load" parks owner-approved
+# desktop apps that hold VRAM, loads the model, then reopens them. Only
+# processes whose executable identity matches one of these apps are ever
+# signaled, and every parked app is reopened after the load (success or
+# failure). ComfyUI and Maestro keep their servers running and release their
+# own weights through their documented APIs (non-destructive, idle only).
+PARK_SESSION_APPS = {
+    "brave": "Brave",
+    "cursor": "Cursor",
+    "grokbuild": "grokbuild",
+    "paradev": "Paradev",
+}
+PARK_MEDIA_APPS = {"comfyui": "ComfyUI", "maestro": "Maestro"}
+PARK_TIMEOUT_S = float(os.environ.get("LOCAL_MODEL_PARK_TIMEOUT_S", "25"))
 # Sunshine's Moonlight control/stream ports: established connections here
 # mean a remote session is live and its host must not be stopped.
 MOONLIGHT_PORTS = (47984, 47989, 48010)
@@ -610,6 +626,76 @@ def live_slots(model: dict) -> int | None:
     return len(slots)
 
 
+def _timestamp_value(value) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return datetime.fromisoformat(value.strip().replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def last_used_from_log() -> dict:
+    """Latest successful load/switch time per model from the action log."""
+    used = {}
+    try:
+        lines = LOG.read_text(errors="replace").splitlines()
+    except OSError:
+        return used
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("ok") is not True:
+            continue
+        stamp = event.get("time")
+        when = _timestamp_value(stamp)
+        if when is None:
+            continue
+        action = event.get("action")
+        ids = []
+        if action in {"start", "switch", "add", "team_load", "replace", "run-alone"}:
+            mid = event.get("model")
+            if isinstance(mid, str) and mid:
+                ids = [mid]
+        elif action == "team_up" and isinstance(event.get("members"), list):
+            ids = [m for m in event["members"] if isinstance(m, str) and m]
+        for mid in ids:
+            old = _timestamp_value(used.get(mid))
+            if old is None or when > old:
+                used[mid] = stamp if isinstance(stamp, str) else when
+    return used
+
+
+def read_last_used() -> dict:
+    try:
+        data = json.loads(LAST_USED.read_text())
+        if isinstance(data, dict):
+            return {mid: stamp for mid, stamp in data.items()
+                    if isinstance(mid, str) and _timestamp_value(stamp) is not None}
+    except (OSError, ValueError):
+        pass
+    return last_used_from_log()
+
+
+def record_last_used(model_id: str) -> None:
+    """Remember when a model was last loaded for the picker's default order."""
+    try:
+        used = read_last_used()
+        used[model_id] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        temporary = LAST_USED.with_suffix(".tmp")
+        temporary.write_text(json.dumps(used, sort_keys=True))
+        os.replace(temporary, LAST_USED)
+    except OSError as exc:
+        log({"action": "record_last_used", "model": model_id, "ok": False, "error": str(exc)})
+
+
 def record_active(model_id: str) -> None:
     """Remember the last successfully started model for boot restore."""
     try:
@@ -618,6 +704,7 @@ def record_active(model_id: str) -> None:
             {"id": model_id, "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}))
     except OSError as exc:
         log({"action": "record_active", "model": model_id, "ok": False, "error": str(exc)})
+    record_last_used(model_id)
 
 
 def last_active() -> str:
@@ -1113,6 +1200,10 @@ def sync_opencode_models_multi(specs: list[dict], regged: dict,
                                      a, f"{a} · local ({model.get('label', served)})")}
                 changed = True
             entry = entries[akey]
+            for field, value in model.get("picker_alias_defaults", {}).items():
+                if field not in entry:
+                    entry[field] = value
+                    changed = True
             if entry.get("modelID") != f"local-llama/{a}":
                 entry["modelID"] = f"local-llama/{a}"
                 changed = True
@@ -1250,6 +1341,10 @@ def sync_opencode_models(allowed: list[str], model: dict) -> str | None:
             changed = True
         want_disabled = a not in allowed
         entry = entries[akey]
+        for field, value in model.get("picker_alias_defaults", {}).items():
+            if field not in entry:
+                entry[field] = value
+                changed = True
         if bool(entry.get("disabled", False)) != want_disabled:
             if want_disabled:
                 entry["disabled"] = True
@@ -3511,15 +3606,38 @@ def freevram_guard(name: str) -> str | None:
     return None
 
 
+def _park_app_identity(exe: str, comm: str) -> str | None:
+    """Owner-approved session app key for a VRAM-holding process, else None.
+
+    Matched only on the executable path or process name, never on a shell
+    command that merely mentions an app.
+    """
+    exe = exe or ""
+    low = exe.lower()
+    base = os.path.basename(low)
+    name = (comm or "").lower()
+    if low.startswith("/opt/brave.com/brave/") and base == "brave":
+        return "brave"
+    if base in {"grokbuild", "grok-build"} or name in {"grokbuild", "grok-build"}:
+        return "grokbuild"
+    if low == "/usr/share/cursor/cursor" or (
+            low.startswith("/usr/share/cursor/") and base == "cursor"):
+        return "cursor"
+    if low == "/opt/superset/superset" or (
+            low.startswith("/opt/superset/") and base in {"superset", "paradev"}):
+        return "paradev"
+    return None
+
+
 def foreign_gpu_holders(regged: dict) -> list[dict]:
     """GPU allocations outside managed model units, classified for freevram.
 
     Same probe and managed-unit exclusion as before the refactor; each row
     additionally records whether it belongs to an allowlisted owner-stoppable
     unit (matched by ControlGroup/MainPID, never by comm alone) and which
-    session guard currently blocks stopping it. Report-only for everything
-    else — brave, unknown python apps and any registry unit are never
-    stoppable through freevram.
+    session guard currently blocks stopping it. Owner-approved session apps
+    carry `park` and media servers carry `media`; everything else is
+    report-only.
     """
     try:
         rows = subprocess.run(
@@ -3544,13 +3662,15 @@ def foreign_gpu_holders(regged: dict) -> list[dict]:
             if any(actual == g or actual.startswith(g.rstrip("/") + "/")
                    for actual in cgroup_values for g in groups):
                 continue
+            exe_path = ""
             try:
                 comm = (Path("/proc") / str(int(pid)) / "comm").read_text().strip()
                 if comm.startswith("python"):
                     # python/comm says nothing; the venv (or cwd) names the app
                     app = ""
                     try:
-                        exe_parts = Path(os.readlink(f"/proc/{pid}/exe")).parts
+                        exe_path = os.readlink(f"/proc/{pid}/exe")
+                        exe_parts = Path(exe_path).parts
                         if "venvs" in exe_parts:
                             idx = exe_parts.index("venvs")
                             if idx + 1 < len(exe_parts):
@@ -3568,7 +3688,21 @@ def foreign_gpu_holders(regged: dict) -> list[dict]:
                 comm = "unknown"
             holder = {"pid": int(pid), "comm": comm, "mib": int(used),
                       "cgroup": cgroup_values, "name": comm,
-                      "unit": None, "stoppable": False, "guard": None}
+                      "unit": None, "stoppable": False, "guard": None,
+                      "park": None, "media": None}
+            if not exe_path:
+                try:
+                    exe_path = os.readlink(f"/proc/{pid}/exe")
+                except OSError:
+                    exe_path = ""
+            low_comm = str(comm).lower()
+            if low_comm.startswith("python"):
+                if "comfy" in low_comm:
+                    holder["media"] = "comfyui"
+                elif "maestro" in low_comm:
+                    holder["media"] = "maestro"
+            if holder["media"] is None and holder["park"] is None:
+                holder["park"] = _park_app_identity(exe_path, comm)
             for name, (group, mainpid) in owners.items():
                 if not group and not mainpid:
                     continue
@@ -3577,7 +3711,8 @@ def foreign_gpu_holders(regged: dict) -> list[dict]:
                                       or actual.startswith(group.rstrip("/") + "/")
                                       for actual in cgroup_values)):
                     holder.update(name=name, unit=FREEVRAM_UNITS[name]["unit"],
-                                  stoppable=True, guard=freevram_guard(name))
+                                  stoppable=True, guard=freevram_guard(name),
+                                  park=None, media=None)
                     break
             holders.append(holder)
         return holders
@@ -3597,6 +3732,432 @@ def foreign_gpu_usage(regged: dict) -> str:
     holders = foreign_gpu_holders(regged)
     return "; ".join(f"{h['comm']} (pid {h['pid']}, {h['mib']} MiB)"
                      for h in holders[:4])
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        stat = (Path("/proc") / str(pid) / "stat").read_text()
+        return stat.rsplit(")", 1)[1].split()[0] not in {"Z", "X"}
+    except (OSError, IndexError):
+        return False
+
+
+def _proc_cmdline(pid: int) -> list[str]:
+    raw = (Path("/proc") / str(pid) / "cmdline").read_bytes()
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def _proc_ppid(pid: int) -> int | None:
+    try:
+        stat = (Path("/proc") / str(pid) / "stat").read_text()
+        return int(stat.rsplit(")", 1)[1].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def parkable_session_processes() -> dict[str, dict]:
+    """Group every process of the owner-approved session apps by app key.
+
+    Returns {app: {"app", "roots", "pids"}}. Roots are the processes whose
+    parent is outside the app (normally one per window/instance); only roots
+    are signaled, and the whole app is watched until its processes exit.
+    """
+    uid = os.getuid()
+    found: dict[str, dict] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            exe = os.readlink(entry / "exe")
+            comm = (entry / "comm").read_text().strip()
+        except OSError:
+            continue
+        app = _park_app_identity(exe, comm)
+        if not app:
+            continue
+        ppid = _proc_ppid(pid)
+        group = found.setdefault(app, {"app": app, "pids": set(), "parents": {}})
+        group["pids"].add(pid)
+        group["parents"][pid] = ppid
+    for group in found.values():
+        pids = group["pids"]
+        roots = sorted(pid for pid in pids if group["parents"].get(pid) not in pids)
+        group["roots"] = roots or [min(pids)]
+        del group["parents"]
+    return found
+
+
+def _park_root_record(app: str, pid: int) -> dict | None:
+    """Everything needed to reopen one root process after the load."""
+    proc = Path("/proc") / str(pid)
+    try:
+        argv = _proc_cmdline(pid)
+        exe = os.readlink(proc / "exe")
+        cwd = os.readlink(proc / "cwd")
+        raw_env = (proc / "environ").read_bytes()
+    except OSError:
+        return None
+    if not argv:
+        return None
+    # Chromium/Electron main processes rewrite /proc/<pid>/cmdline into one
+    # space-joined process title; recover the real argv for relaunching.
+    if len(argv) == 1 and " " in argv[0]:
+        try:
+            split = shlex.split(argv[0])
+        except ValueError:
+            split = argv[0].split()
+        if split:
+            argv = split
+    if exe and os.path.isabs(exe) and argv:
+        argv[0] = exe
+    env: dict[str, str] = {}
+    for item in raw_env.split(b"\0"):
+        if b"=" in item:
+            key, value = item.split(b"=", 1)
+            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return {"app": app, "pid": pid, "argv": argv, "exe": exe,
+            "cwd": cwd or None, "env": env or None}
+
+
+def _spawn_detached(argv: list[str], exe: str | None = None,
+                    cwd: str | None = None, env: dict | None = None) -> None:
+    """Relaunch an app outside the controller's systemd cgroup.
+
+    A plain Popen child would inherit the tray service's cgroup and die when
+    the tray restarts. systemd-run --user --scope moves it to its own transient
+    app scope; if that is unavailable, fall back to a detached Popen.
+    """
+    env_map = env if env else None
+    runtime = (env_map or os.environ).get("XDG_RUNTIME_DIR")
+    bus = (env_map or os.environ).get("DBUS_SESSION_BUS_ADDRESS")
+    if os.path.exists("/usr/bin/systemd-run") and (runtime or bus):
+        command = ["/usr/bin/systemd-run", "--user", "--scope", "--quiet",
+                   "--collect",
+                   "--description=Reopened by local-model Free & load",
+                   "--", *argv]
+        try:
+            proc = subprocess.Popen(
+                command, cwd=cwd or None, env=env_map,
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+                close_fds=True)
+            # With --scope systemd-run stays alive with the app; a quick
+            # nonzero exit means it could not launch it, so use the fallback.
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline and proc.poll() is None:
+                time.sleep(0.05)
+            if proc.poll() is None or proc.returncode == 0:
+                return
+        except (OSError, ValueError):
+            pass
+    subprocess.Popen(
+        argv, executable=exe or None, cwd=cwd or None, env=env_map,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+
+
+def _restore_session_apps(records: list[dict], dry_run: bool = False) -> None:
+    """Reopen parked apps detached, in the order they were recorded."""
+    for record in records:
+        app = record["app"]
+        label = PARK_SESSION_APPS.get(app, app)
+        argv = list(record["argv"])
+        if app == "brave":
+            child = any(a.startswith("--type=") for a in argv)
+            app_window = any(a.startswith("--app-id=") for a in argv)
+            if (not child and not app_window
+                    and "--restore-last-session" not in argv):
+                argv.append("--restore-last-session")
+        if dry_run:
+            print(f"would reopen {label}")
+            continue
+        try:
+            _spawn_detached(argv, exe=record.get("exe"),
+                            cwd=record.get("cwd"), env=record.get("env"))
+            print(f"reopened {label}")
+        except (OSError, ValueError) as exc:
+            print(f"note: could not reopen {label}: {exc}")
+
+
+def _park_session_app(app: str, dry_run: bool = False) -> list[dict]:
+    """Gracefully close every process of one approved app; return restore records.
+
+    Only SIGTERM is sent (never SIGKILL), so the app can save its session.
+    Processes that do not exit within PARK_TIMEOUT_S are left running and
+    are not reopened later (the app was never parked).
+    """
+    info = parkable_session_processes().get(app)
+    if not info:
+        return []
+    label = PARK_SESSION_APPS.get(app, app)
+    if dry_run:
+        print(f"would close and reopen {label} "
+              f"({len(info['pids'])} process(es))")
+        return []
+    records = [_park_root_record(app, pid) for pid in info["roots"]]
+    records = [record for record in records if record]
+    if not records:
+        return []
+    for record in records:
+        try:
+            os.kill(record["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            print(f"note: could not ask {label} pid {record['pid']} to close: {exc}")
+    deadline = time.monotonic() + PARK_TIMEOUT_S
+    grace = None
+    while time.monotonic() < deadline:
+        alive_roots = [r for r in records if _pid_alive(r["pid"])]
+        alive_any = [pid for pid in info["pids"] if _pid_alive(pid)]
+        if not alive_roots:
+            if not alive_any:
+                break
+            if grace is None:
+                grace = time.monotonic() + 5.0
+            elif time.monotonic() >= grace:
+                break
+        elif grace is not None:
+            grace = None
+        time.sleep(0.25)
+    parked = [r for r in records if not _pid_alive(r["pid"])]
+    for record in records:
+        if _pid_alive(record["pid"]):
+            print(f"note: {label} (pid {record['pid']}) did not close; left running")
+    if parked:
+        print(f"parked {label}; it reopens after the load")
+    return parked
+
+
+class ParkSession:
+    """Apps, units and media weights temporarily parked for one load."""
+
+    def __init__(self) -> None:
+        self.need_mib = 0
+        self.covered = False
+        self.session_records: list[dict] = []
+        self.stopped_units: list[str] = []
+        self.released_media: list[str] = []
+        self.parked_labels: list[str] = []
+        self.restored = False
+
+    def restore(self) -> None:
+        """Reopen parked apps and restart parked units; idempotent."""
+        if self.restored:
+            return
+        self.restored = True
+        if self.session_records:
+            _restore_session_apps(self.session_records)
+        for name in self.stopped_units:
+            unit = FREEVRAM_UNITS[name]["unit"]
+            result = systemctl("start", unit)
+            if result.returncode == 0:
+                print(f"restarted {unit} (--free-vram)")
+            else:
+                why = (result.stderr.strip() or result.stdout.strip()
+                       or f"see journalctl --user -u {unit}")
+                print(f"note: could not restart {unit}: {why}")
+        if self.parked_labels:
+            print(f"--free-vram: parked then restored: "
+                  f"{', '.join(self.parked_labels)}")
+        if self.released_media:
+            print(f"--free-vram: released weights: "
+                  f"{', '.join(self.released_media)}")
+
+
+def park_options(regged: dict) -> list[dict]:
+    """Ordered VRAM sources Free & load may reclaim for one load.
+
+    Media weight release goes first (non-destructive; servers stay open),
+    then guarded desktop units cheapest first, then owner-approved session
+    apps cheapest first. Each row: {kind, app, name, mib, guard}. Guarded
+    rows stay in the list (visible, not counted as coverable).
+    """
+    try:
+        holders = foreign_gpu_holders(regged)
+    except Exception:
+        holders = []
+    units: list[dict] = []
+    apps: dict[str, int] = {}
+    measured_apps: set[str] = set()
+    media: dict[str, int] = {}
+    for holder in holders:
+        mib = int(holder.get("mib") or 0)
+        if holder.get("stoppable"):
+            units.append({
+                "kind": "unit", "app": holder["name"], "name": holder["name"],
+                "mib": mib, "guard": holder.get("guard")})
+            continue
+        app = holder.get("park")
+        if app:
+            apps[app] = apps.get(app, 0) + mib
+            measured_apps.add(app)
+        media_name = holder.get("media")
+        if media_name:
+            media[media_name] = media.get(media_name, 0) + mib
+    # Graphics apps such as Brave do not appear in nvidia-smi's compute-app
+    # list even while their compositor holds VRAM. Measure them from pmon's
+    # per-process framebuffer memory (which includes graphics) before calling
+    # them unmeasured; when even that is unavailable the row keeps mib=0,
+    # measured=False and the outcome is verified by measuring free VRAM after
+    # parking (and restored on a shortfall).
+    running_apps: dict = {}
+    try:
+        running_apps = parkable_session_processes()
+    except Exception:
+        running_apps = {}
+    unmeasured_apps = [app for app in running_apps if app not in measured_apps]
+    if unmeasured_apps:
+        procs = None
+        try:
+            procs = gpu_processes()
+        except Exception:
+            procs = None
+        if procs is not None:
+            by_pid = {int(row.get("pid") or 0): int(row.get("mib") or 0)
+                      for row in procs if isinstance(row, dict)}
+            for app in unmeasured_apps:
+                pids = running_apps[app].get("pids") or ()
+                total = sum(by_pid.get(int(pid), 0) for pid in pids)
+                apps[app] = apps.get(app, 0) + total
+                measured_apps.add(app)
+    for app in running_apps:
+        apps.setdefault(app, 0)
+    busy = None
+    if media:
+        try:
+            busy = bool(visual_block())
+        except Exception:
+            busy = True
+    steps: list[dict] = []
+    for app, mib in sorted(media.items(), key=lambda kv: -kv[1]):
+        steps.append({
+            "kind": "media", "app": app,
+            "name": PARK_MEDIA_APPS.get(app, app), "mib": mib,
+            "guard": "visual-busy" if busy else None})
+    steps.extend(sorted(units, key=lambda row: row["mib"]))
+    for app, mib in sorted(apps.items(), key=lambda kv: (kv[1] == 0, kv[1], kv[0])):
+        steps.append({
+            "kind": "session", "app": app,
+            "name": PARK_SESSION_APPS.get(app, app), "mib": mib,
+            "measured": app in measured_apps,
+            "guard": None})
+    return steps
+
+
+def park_for_need(regged: dict, need_mib: int, dry_run: bool = False,
+                  options: list[dict] | None = None) -> ParkSession:
+    """Free `need_mib` additional MiB by parking allowed apps/units.
+
+    Refuses before touching anything when the allowed sources cannot cover
+    the need. Anything parked is restored immediately if the measured free
+    memory still falls short. Callers must call session.restore() after the
+    load (success or failure) when covered is True.
+    """
+    session = ParkSession()
+    session.need_mib = max(0, int(need_mib))
+    free = vram_free_mib()
+    if free is None:
+        print("refusing: cannot read free VRAM from nvidia-smi")
+        return session
+    base = free
+    target = base + session.need_mib
+    if base >= target:
+        session.covered = True
+        return session
+    steps = park_options(regged) if options is None else options
+    unguarded = [step for step in steps if not step.get("guard")]
+    known = base + sum(int(step["mib"]) for step in unguarded
+                       if int(step.get("mib") or 0) > 0)
+    unknown_present = any(int(step.get("mib") or 0) <= 0
+                          and step.get("measured") is not True
+                          for step in unguarded)
+    if known < target and not unknown_present:
+        print(f"--free-vram: allowed apps and units can free at most "
+              f"{known - base} MiB now; {session.need_mib} MiB is needed "
+              f"(free {base} MiB). Nothing was closed.")
+        return session
+    if dry_run:
+        projected = base
+        for step in unguarded:
+            if projected >= target:
+                break
+            if (step.get("kind") == "session"
+                    and int(step.get("mib") or 0) <= 0
+                    and step.get("measured") is True):
+                continue
+            label = step["name"]
+            mib = int(step["mib"])
+            size = f" ({mib} MiB)" if mib > 0 else " (amount unmeasured)"
+            if step["kind"] == "session":
+                print(f"would close and reopen {label}{size}")
+            elif step["kind"] == "unit":
+                print(f"would stop {FREEVRAM_UNITS[label]['unit']} "
+                      f"({label}, {step['mib']} MiB)")
+            else:
+                print(f"would release {label} weights ({step['mib']} MiB)")
+            projected += max(0, mib)
+        if projected < target and unknown_present:
+            print("  (the unmeasured app is closed only if the measured "
+                  "sources do not cover the gap; memory is re-measured)")
+        session.covered = True
+        return session
+    for step in unguarded:
+        before = vram_free_mib()
+        if before is not None and before >= target:
+            break
+        kind = step["kind"]
+        if (kind == "session" and int(step.get("mib") or 0) <= 0
+                and step.get("measured") is True):
+            print(f"note: {step['name']} holds no measurable VRAM; left alone")
+            continue
+        if kind == "media":
+            urls = verified_media_urls() or {}
+            app = step["app"]
+            url = urls.get(app)
+            if not url:
+                print(f"note: cannot verify the {step['name']} endpoint; left alone")
+                continue
+            action = unload_comfy if app == "comfyui" else unload_maestro
+            state, detail = action(url)
+            print(f"{app}: {detail}")
+            if state == "freed":
+                session.released_media.append(step["name"])
+        elif kind == "unit":
+            name = step["name"]
+            unit = FREEVRAM_UNITS[name]["unit"]
+            result = systemctl("stop", unit)
+            if result.returncode != 0:
+                why = (result.stderr.strip() or result.stdout.strip()
+                       or f"see journalctl --user -u {unit}")
+                print(f"note: could not stop {unit}: {why}")
+                continue
+            session.stopped_units.append(name)
+            session.parked_labels.append(name)
+            print(f"stopped {unit} ({name}, {step['mib']} MiB)")
+        elif kind == "session":
+            records = _park_session_app(step["app"])
+            if records:
+                session.session_records.extend(records)
+                session.parked_labels.append(step["name"])
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            now_free = vram_free_mib()
+            if now_free is None or now_free >= target:
+                break
+            if before is not None and now_free > before:
+                break
+            time.sleep(0.25)
+    final_free = vram_free_mib()
+    session.covered = final_free is not None and final_free >= target
+    if not session.covered:
+        print(f"--free-vram: freed to {final_free if final_free is not None else 'unknown'} MiB; "
+              f"still short of {target} MiB. Restoring what was parked.")
+        session.restore()
+    return session
 
 
 def memory_owners(proc=Path("/proc")):
@@ -3820,8 +4381,10 @@ def vram_refusal(problem: str, regged: dict, need_mib: int | None = None) -> str
     text = (f"{problem}\n  VRAM held outside managed models: {detail}\n"
             "  Closing those processes frees VRAM; then retry the switch.")
     if need_mib is not None and need_mib > 0:
-        text += (f"\n  Self-service: local-model freevram auto --need {need_mib}"
-                 " --yes   (or: local-model freevram list)")
+        text += ("\n  One click: choose the model in the tray and press Load — "
+                 "approved apps close, the model loads, then the apps reopen.")
+        text += (f"\n  Self-service: local-model switch <id> --yes --free-vram "
+                 "   (or: local-model freevram list)")
     return text
 
 
@@ -4040,6 +4603,8 @@ def cmd_start(regged: dict, model_id: str, dry_run: bool,
             return 1
         if dry_run:
             return 0
+        if remember:
+            record_last_used(model_id)
         sync_result = sync_gateway_multi(
             regged, running(regged), primary=model_id) if sync else "synced"
         return 0 if sync_result in {"synced", "already-current"} else 1
@@ -4294,6 +4859,7 @@ def cmd_add(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
               "consider unloading a model (`local-model stop <id> --yes`).")
     new_residents = residents + [model_id]
     record_active_multi(residents[0], new_residents)
+    record_last_used(model_id)
     sync_result = sync_gateway_multi(regged, new_residents, primary=residents[0])
     if sync_result not in {"synced", "already-current"}:
         print(f"note: gateway synchronization: {sync_result}")
@@ -4708,10 +5274,13 @@ def freevram_list(regged: dict, as_json: bool) -> int:
     holders = foreign_gpu_holders(regged)
     if as_json:
         # Pinned cross-worker contract (tray-state inlines this array).
+        # parkable/app are additive fields for the one-click Free & load path.
         print(json.dumps({"holders": [
             {"name": h["name"], "pid": h["pid"], "mib": h["mib"],
              "unit": h["unit"], "stoppable": h["stoppable"],
-             "guard": h["guard"]} for h in holders]}))
+             "guard": h["guard"],
+             "parkable": bool(h.get("park") or h.get("media")),
+             "app": h.get("park") or h.get("media")} for h in holders]}))
         return 0
     if not holders:
         print("no foreign VRAM holders")
@@ -4724,8 +5293,12 @@ def freevram_list(regged: dict, as_json: bool) -> int:
                 suffix = f"  guard: {h['guard']} (blocked; --force overrides on stop)"
             else:
                 suffix = "  guard: none"
+        elif h.get("park"):
+            suffix = "  parkable: yes (Free & load closes and reopens it automatically)"
+        elif h.get("media"):
+            suffix = "  parkable: yes (Free & load releases idle weights; server stays open)"
         else:
-            suffix = "  (not an allowlisted desktop unit; close it yourself)"
+            suffix = "  (not an approved parkable app; close it yourself)"
         print(f"{h['name']}  pid {h['pid']}  {h['mib']} MiB"
               f"  stoppable: {'yes' if h['stoppable'] else 'no'}{suffix}")
     return 0
@@ -4780,12 +5353,15 @@ def freevram_check(regged: dict, model_id: str, as_json: bool) -> int:
     shortfall = max(0, needed - projected)
     ram_needed = int(model["ram_mib"]) + RAM_RESERVE_MIB
     ram_projected = available + (ram_credit or 0)
-    candidates = sorted(
-        (h for h in foreign_gpu_holders(regged) if h["stoppable"]),
-        key=lambda h: h["mib"])
-    coverable = [{"name": h["name"], "mib": h["mib"], "guard": h["guard"]}
-                 for h in candidates]
-    freeable = sum(h["mib"] for h in candidates if h["guard"] is None)
+    candidates = park_options(regged)
+    coverable = [{"name": row["name"], "mib": row["mib"],
+                  "guard": row["guard"], "kind": row["kind"],
+                  "app": row["app"],
+                  "measured": bool(row.get(
+                      "measured", int(row.get("mib") or 0) > 0))}
+                 for row in candidates]
+    freeable = sum(row["mib"] for row in candidates
+                   if row["guard"] is None)
     # A gap inside the switch tolerance is estimate noise: cmd_switch will
     # unload and try the load anyway, restoring the old model on failure.
     covers = shortfall <= SWITCH_TOLERANCE_MIB or freeable >= shortfall
@@ -4816,9 +5392,11 @@ def freevram_check(regged: dict, model_id: str, as_json: bool) -> int:
         return 0
     if covers:
         if shortfall > SWITCH_TOLERANCE_MIB:
-            names = ", ".join(f"{h['name']} ({h['mib']} MiB)"
-                              for h in candidates if h["guard"] is None)
-            print(f"freeing {names} will cover it — the switcher will offer this")
+            names = ", ".join(
+                f"{h['name']} ({h['mib']} MiB)" if h["mib"] > 0
+                else f"{h['name']} (unmeasured)"
+                for h in candidates if h["guard"] is None)
+            print(f"parking {names} will cover it — Free & load does this automatically")
         elif shortfall > 0:
             print(f"{shortfall} MiB short is within the {SWITCH_TOLERANCE_MIB} MiB "
                   "switch tolerance — the engine will be the judge; the old model "
@@ -4832,7 +5410,7 @@ def freevram_check(regged: dict, model_id: str, as_json: bool) -> int:
                        if not h["stoppable"]]
         close_text = (f"close {', '.join(report_only[:3])}" if report_only
                       else "free more VRAM another way")
-        print(f"cannot fit even after freeing everything freeable "
+        print(f"cannot fit even after parking every allowed app "
               f"({shortfall} MiB short{blocked_text}) — lower the model's "
               f"context or {close_text}")
     return 0
@@ -5016,6 +5594,60 @@ def release_failed_target(model: dict) -> bool:
     return stop_and_wait(model["id"], model, False, strict=True)
 
 
+def start_with_parking(regged: dict, model_id: str, dry_run: bool,
+                       fit: bool = False, confirmed: bool = False) -> int:
+    """Start the only model; if VRAM is short, park approved apps first and
+    reopen them after the load (success or failure)."""
+    model = regged[model_id]
+    free_now = vram_free_mib()
+    if free_now is None:
+        return cmd_start(regged, model_id, dry_run, fit=fit, cleanup_failure=False)
+    problem = memory_problem(model)
+    if (not problem or "MiB VRAM" not in problem or ram_short(problem)):
+        return cmd_start(regged, model_id, dry_run, fit=fit, cleanup_failure=False)
+    need_hint = max(0, int(model["vram_mib"]) + VRAM_RESERVE_MIB - free_now)
+    if need_hint <= 0:
+        return cmd_start(regged, model_id, dry_run, fit=fit, cleanup_failure=False)
+    if need_hint <= VRAM_SHORTFALL_TOLERANCE_MIB and not fit:
+        # Estimate noise: never close desktop apps for a gap the switch
+        # tolerance already accepts; let the engine be the judge.
+        print(f"note: projected fit is short by {need_hint} MiB (within "
+              f"{VRAM_SHORTFALL_TOLERANCE_MIB} MiB tolerance); "
+              "attempting the load without parking apps.")
+        return cmd_start(regged, model_id, dry_run, preflight=False)
+    if not dry_run and not confirmed:
+        print("refusing: --free-vram closes and reopens approved apps; "
+              "repeat with --yes once the owner agrees.")
+        log({"action": "start", "model": model_id, "ok": False,
+             "error": "free-vram not confirmed"})
+        return 1
+    print(f"--free-vram: making {need_hint} MiB room for {model_id}")
+    session = park_for_need(regged, need_hint, dry_run)
+    try:
+        if not session.covered:
+            if fit and not dry_run:
+                return cmd_start(regged, model_id, dry_run, fit=True, cleanup_failure=False)
+            text = vram_refusal(problem, regged, need_mib=need_hint)
+            print(f"refusing: {text}")
+            if dry_run:
+                return 1
+            log({"action": "start", "model": model_id, "ok": False, "error": problem})
+            return 1
+        if dry_run:
+            print(f"would start {model['unit']}")
+            return 0
+        problem_after = memory_problem(model)
+        if problem_after:
+            text = vram_refusal(problem_after, regged, need_mib=need_hint)
+            print(f"refusing: {text}")
+            log({"action": "start", "model": model_id, "ok": False,
+                 "error": problem_after})
+            return 1
+        return cmd_start(regged, model_id, dry_run, fit=fit, cleanup_failure=False)
+    finally:
+        session.restore()
+
+
 def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
                fit: bool = False, free_vram: bool = False,
                replacing: list[str] | None = None) -> int:
@@ -5043,7 +5675,9 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
         others = [other for other in others if other in replacing]
     if not others:
         print(f"no other model is running; starting {model_id} without unloading anything")
-        rc = cmd_start(regged, model_id, dry_run, fit=fit, cleanup_failure=False)
+        rc = (start_with_parking(regged, model_id, dry_run, fit=fit, confirmed=confirmed)
+              if free_vram else
+              cmd_start(regged, model_id, dry_run, fit=fit, cleanup_failure=False))
         if rc != 0 and not dry_run:
             released = release_failed_target(model)
             if not released:
@@ -5088,23 +5722,15 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
     problem = memory_problem(model, extra_free_mib=reclaimable,
                              extra_ram_mib=ram_reclaimable)
     retry = False
-    # Desktop units --free-vram stopped for this switch; restarted finally-style
-    # (after a successful load AND on every failure/abort path that follows).
-    stopped_freevram: list[str] = []
+    # Everything --free-vram parked for this switch (approved desktop apps,
+    # units, media weights); restored finally-style after a successful load
+    # AND on every failure/abort path that follows.
+    park_sessions: list[ParkSession] = []
 
-    def restart_freevram_units() -> None:
-        """Best-effort restart of the desktop units this switch stopped."""
-        for name in stopped_freevram:
-            unit = FREEVRAM_UNITS[name]["unit"]
-            result = systemctl("start", unit)
-            if result.returncode == 0:
-                print(f"restarted {unit} (--free-vram)")
-            else:
-                why = (result.stderr.strip() or result.stdout.strip()
-                       or f"see journalctl --user -u {unit}")
-                print(f"note: could not restart {unit}: {why}")
-        if stopped_freevram:
-            print(f"--free-vram: stopped then restarted: {', '.join(stopped_freevram)}")
+    def restore_parked_apps() -> None:
+        """Best-effort reopen/restart of everything this switch parked."""
+        for session in park_sessions:
+            session.restore()
 
     if problem:
         if ram_short(problem):
@@ -5124,6 +5750,8 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
                       "unreadable; no model was stopped.")
                 return 1
             projected = free_now + reclaimable
+            target = model["vram_mib"] + VRAM_RESERVE_MIB
+            need_hint = max(0, target - projected)
             plan = plan_fit(model, projected, ram_reclaimable) if fit else None
             if plan:
                 retry = True
@@ -5131,52 +5759,47 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
                     f"note: not enough VRAM; --fit will run {plan['ngl']} of "
                     f"{plan['current']} layers on GPU (~{plan['moved_mib']} MiB on CPU)."
                 )
-            elif (VRAM_SHORTFALL_RETRY
-                  and projected + VRAM_SHORTFALL_TOLERANCE_MIB
-                  >= model["vram_mib"] + VRAM_RESERVE_MIB):
-                retry = True
-                print(
-                    f"note: projected fit is short ({problem.split(' but ')[-1].rstrip('.')}). "
-                    "Unloading first anyway: the load is attempted and the previous "
-                    "model is restored automatically if it does not fit."
-                )
             else:
-                if (not fit and not dry_run and sys.stdin.isatty()):
-                    candidate = plan_fit(model, projected, ram_reclaimable)
-                    if candidate:
-                        need_hint = max(0, model["vram_mib"] + VRAM_RESERVE_MIB
-                                        - projected)
-                        print(f"not enough VRAM: "
-                              f"{vram_refusal(problem, regged, need_mib=need_hint)}")
-                        answer = input(
-                            f"Unload {', '.join(others)} and fit by moving "
-                            f"~{candidate['moved_mib']} MiB to RAM "
-                            f"({candidate['ngl']} of {candidate['current']} layers on GPU)? "
-                            "[y/N] ")
-                        if answer.strip().lower() in {"y", "yes"}:
-                            fit = True
-                            plan = candidate
-                            retry = True
-                            print(
-                                f"note: --fit will run {plan['ngl']} of "
-                                f"{plan['current']} layers on GPU "
-                                f"(~{plan['moved_mib']} MiB on CPU)."
-                            )
+                # --free-vram: the owner pre-approved parking approved apps,
+                # guarded desktop units and idle media weights before anything
+                # is unloaded (or refused).
+                if (free_vram
+                        and need_hint > VRAM_SHORTFALL_TOLERANCE_MIB):
+                    print(f"--free-vram: making {need_hint} MiB room by "
+                          "parking approved apps and units")
+                    park_session = park_for_need(regged, need_hint, dry_run)
+                    if park_session.covered:
+                        retry = True
+                        if not dry_run:
+                            park_sessions.append(park_session)
+                if (not retry and VRAM_SHORTFALL_RETRY
+                        and projected + VRAM_SHORTFALL_TOLERANCE_MIB >= target):
+                    retry = True
+                    print(
+                        f"note: projected fit is short ({problem.split(' but ')[-1].rstrip('.')}). "
+                        "Unloading first anyway: the load is attempted and the previous "
+                        "model is restored automatically if it does not fit."
+                    )
                 if not retry:
-                    need_hint = max(0, model["vram_mib"] + VRAM_RESERVE_MIB
-                                    - projected)
-                    # --free-vram: the owner pre-approved stopping desktop
-                    # holders (sunshine/hex, cheapest first, guards respected)
-                    # to cover the shortfall before unloading anything.
-                    if free_vram and need_hint > 0:
-                        print(f"--free-vram: trying to free {need_hint} MiB from "
-                              "desktop holders (cheapest first)")
-                        stopped_names, _, covered = freevram_auto_stops(
-                            regged, need_hint, dry_run)
-                        if covered:
-                            retry = True
-                            if not dry_run:
-                                stopped_freevram.extend(stopped_names)
+                    if (not fit and not dry_run and sys.stdin.isatty()):
+                        candidate = plan_fit(model, projected, ram_reclaimable)
+                        if candidate:
+                            print(f"not enough VRAM: "
+                                  f"{vram_refusal(problem, regged, need_mib=need_hint)}")
+                            answer = input(
+                                f"Unload {', '.join(others)} and fit by moving "
+                                f"~{candidate['moved_mib']} MiB to RAM "
+                                f"({candidate['ngl']} of {candidate['current']} layers on GPU)? "
+                                "[y/N] ")
+                            if answer.strip().lower() in {"y", "yes"}:
+                                fit = True
+                                plan = candidate
+                                retry = True
+                                print(
+                                    f"note: --fit will run {plan['ngl']} of "
+                                    f"{plan['current']} layers on GPU "
+                                    f"(~{plan['moved_mib']} MiB on CPU)."
+                                )
                     if not retry:
                         text = vram_refusal(problem, regged, need_mib=need_hint)
                         print(f"refusing before unloading anything: {text}")
@@ -5197,6 +5820,7 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
         return 0
     for other in others:
         if not stop_and_wait(other, regged[other], dry_run, strict=True):
+            restore_parked_apps()
             return 1
 
     def restore() -> None:
@@ -5230,7 +5854,7 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
 
     if not switch_released(regged):
         print("aborting after unload: release is unverified; no model will be started")
-        restart_freevram_units()
+        restore_parked_apps()
         return 1
     free_after, ram_after = stable_samples()
     problem = memory_problem(model, samples=(free_after, ram_after))
@@ -5241,7 +5865,7 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
             print(f"aborting after unload: {problem}. Restoring the previous model.")
             log({"action": "switch", "model": model_id, "ok": False, "error": problem})
             restore()
-            restart_freevram_units()
+            restore_parked_apps()
             return 1
         need_hint = max(0, model["vram_mib"] + VRAM_RESERVE_MIB
                         - (free_after or 0))
@@ -5250,7 +5874,7 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
             print(f"aborting after unload: {text}. Restoring the previous model.")
             log({"action": "switch", "model": model_id, "ok": False, "error": problem})
             restore()
-            restart_freevram_units()
+            restore_parked_apps()
             return 1
         if fit:
             print(f"note: after unload {text.splitlines()[0]}; fitting with CPU layers.")
@@ -5261,8 +5885,10 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
                 print(f"  VRAM held outside managed models: {holders}")
                 print("  That is the shortfall: close those processes to make this load fit.")
                 if need_hint > 0:
-                    print(f"  Self-service: local-model freevram auto --need {need_hint}"
-                          " --yes   (or: local-model freevram list)")
+                    print("  One click: choose the model in the tray and press Load — "
+                          "approved apps close, the model loads, then the apps reopen.")
+                    print("  Self-service: local-model switch <id> --yes --free-vram"
+                          "   (or: local-model freevram list)")
     rc = cmd_start(regged, model_id, dry_run,
                    preflight=not retry or fit, fit=fit,
                    cleanup_failure=False, remember=False)
@@ -5274,7 +5900,7 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
                   "inspect `local-model status`")
             log({"action": "switch", "model": model_id, "ok": False,
                  "error": "failed destination release unverified"})
-        restart_freevram_units()
+        restore_parked_apps()
         return 1
     record_active(model_id)
     survivors = [mid for mid in running(regged) if mid != model_id]
@@ -5287,9 +5913,10 @@ def cmd_switch(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
     # them on their own ports).
     for other in others:
         clear_port_state(other)
+    parked = [label for session in park_sessions for label in session.parked_labels]
     log({"action": "switch", "model": model_id, "ok": True, "stopped": others,
-         "freevram_stopped": stopped_freevram})
-    restart_freevram_units()
+         "parked": parked})
+    restore_parked_apps()
     return rc
 
 
@@ -5324,6 +5951,7 @@ def _stop_named_incumbents(regged: dict, model_id: str, targets: list[str],
         record_active(model_id)
     else:
         record_active_multi(model_id, residents)
+        record_last_used(model_id)
     sync_result = sync_gateway_multi(regged, residents, primary=model_id)
     if sync_result not in {"synced", "already-current"}:
         print(f"note: gateway synchronization: {sync_result}")
@@ -5364,7 +5992,8 @@ def cmd_replace(regged: dict, model_id: str, source: str | None,
     else:
         if not others:
             print(f"no other model is running; starting {model_id} alone")
-            return cmd_start(regged, model_id, dry_run, fit=fit)
+            return (start_with_parking(regged, model_id, dry_run, fit=fit, confirmed=confirmed)
+                    if free_vram else cmd_start(regged, model_id, dry_run, fit=fit))
         if len(others) > 1:
             print("replace: more than one incumbent is resident; name the one to "
                   "replace with --from <id> (run-alone stops them all):")
@@ -5398,7 +6027,8 @@ def cmd_run_alone(regged: dict, model_id: str, confirmed: bool, dry_run: bool,
                                      dry_run, "run-alone")
     if not others:
         print(f"no other model is running; starting {model_id} alone")
-        return cmd_start(regged, model_id, dry_run, fit=fit)
+        return (start_with_parking(regged, model_id, dry_run, fit=fit, confirmed=confirmed)
+                if free_vram else cmd_start(regged, model_id, dry_run, fit=fit))
     return cmd_switch(regged, model_id, confirmed, dry_run, fit=fit,
                       free_vram=free_vram)
 
@@ -5477,6 +6107,7 @@ def usage() -> str:
         "  reserve add --vram N --ram N --minutes N --reason TEXT [--owner NAME]\n"
         "                                subtract from capacity before admission\n"
         "  reserve remove <id> --yes     release a reservation\n"
+        "  switch <id> --context=N       use a smaller context preset for this launch only\n"
         "  start <id> [--dry-run] [--fit] start a model when nothing else is running\n"
         "  add <id> [--dry-run] [--fit]  load a model alongside the resident if it fits\n"
         "  stop <id> --yes [--dry-run]   unload a model (needs explicit --yes)\n"
@@ -5500,9 +6131,11 @@ def usage() -> str:
         "  queue list [--json]           deferred loads and why they are waiting\n"
         "  queue run --yes               retry the oldest deferred load now (timer-driven)\n"
         "  queue clear <id>|--all --yes  cancel deferred loads\n"
-        "  --free-vram                   switch|replace|run-alone: stop desktop\n"
-        "                                holders (sunshine/hex, cheapest first) to\n"
-        "                                cover a VRAM shortfall, restart afterwards\n"
+        "  --free-vram                   switch|replace|run-alone: make room by\n"
+        "                                parking approved apps (Brave, Cursor,\n"
+        "                                grokbuild, Paradev), releasing idle ComfyUI/\n"
+        "                                Maestro weights and stopping hex/sunshine;\n"
+        "                                reopen/restart them after the load\n"
         "  freevram list [--json]        show desktop processes holding VRAM\n"
         "  freevram check <id> [--json]  would this model fit, and can freevram cover the gap\n"
         "  freevram stop <name> --yes    stop an allowlisted holder: sunshine | hex\n"
@@ -5863,6 +6496,13 @@ def main(argv: list[str]) -> int:
     fit = "--fit" in rest
     free_vram = "--free-vram" in rest
     queued_flag = "--queue" in rest
+    contexts = [a for a in rest if a.startswith("--context=")]
+    if contexts:
+        if (command != "switch" or queued_flag or len(contexts) != 1
+                or not re.fullmatch(r"--context=[1-9][0-9]{0,8}", contexts[0])):
+            print("Use switch ID --context=N without queueing.")
+            return 2
+        rest.remove(contexts[0])
     relief = "--make-room" in rest
     if relief and (command != "switch" or (not confirmed and not dry_run)
                    or queued_flag or fit or free_vram):
@@ -6051,7 +6691,23 @@ def main(argv: list[str]) -> int:
         lock.flush()
         generation = STATE_DIR / "registry-generation.json"
         digest = hashlib.sha256(REGISTRY.read_bytes()).hexdigest()
-        generation.write_text(json.dumps({"sha256": digest}))
+        snapshot = {"sha256": digest}
+        if contexts:
+            from local_model_context import prepare, options
+            try:
+                if len(args) != 1:
+                    raise ValueError("Select exactly one model")
+                row = next(r for r in json.loads(REGISTRY.read_bytes())["models"] if r["id"] == args[0])
+                tokens = int(contexts[0].split("=")[1])
+                if tokens not in options(row)[1:]:
+                    raise ValueError("Invalid preset for this profile")
+                if not dry_run:
+                    prepare(row, tokens, STATE_DIR)
+                    snapshot["context"] = [args[0], tokens]
+            except (OSError, KeyError, TypeError, ValueError, IndexError, StopIteration) as exc:
+                print(f"Cannot prepare context: {exc}")
+                return 1
+        generation.write_text(json.dumps(snapshot))
         os.environ["LOCAL_MODEL_SNAPSHOT_SHA256"] = digest
         try:
             if command in {"start", "add", "switch", "replace", "run-alone",

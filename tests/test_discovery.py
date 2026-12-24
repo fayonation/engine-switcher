@@ -411,7 +411,7 @@ class LibrarySnapshot(Fixtures):
              patch.dict(os.environ, {"ES_MODEL_ROOTS": "", "LOCAL_MODEL_ROOTS": ""}):
             os.environ.pop("ES_MODEL_ROOTS", None)
             os.environ.pop("LOCAL_MODEL_ROOTS", None)
-            self.assertEqual(discovery.model_roots(), (home / "Models",))
+            self.assertEqual(discovery.model_roots(), (home / "ai-workspace" / "Models",))
 
     def test_configured_roots_override_the_default(self):
         first, second = self.root / "a", self.root / "b"

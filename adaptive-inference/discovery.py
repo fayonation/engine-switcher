@@ -10,7 +10,7 @@ Portable paths — every host-specific location is an override, so a clean
 account works without Fay's hardcoded paths (ES6 foundation):
 
   ES_PROC_ROOT             process tree root            (default /proc)
-  ES_MODEL_ROOTS           os.pathsep model roots       (default ~/Models)
+  ES_MODEL_ROOTS           os.pathsep model roots       (default ~/ai-workspace/Models)
   ES_REGISTRY              models.json registry
   ES_MAYA_CONFIG_GLOB      Maya config glob
   ES_COMFY_URL             ComfyUI base URL             (default 127.0.0.1:8188)
@@ -42,7 +42,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-DEFAULT_MODEL_ROOTS = ("~/Models",)
+DEFAULT_MODEL_ROOTS = ("~/ai-workspace/Models",)
 PROC_ROOT = Path(os.environ.get("ES_PROC_ROOT", "/proc"))
 ACTIVE_TTL_S = float(os.environ.get("ES_ACTIVE_TTL_S", "3"))
 IDLE_TTL_S = float(os.environ.get("ES_IDLE_TTL_S", "20"))
@@ -60,8 +60,8 @@ MAX_PROCESS_SCAN = int(os.environ.get("ES_MAX_PROCESS_SCAN", "4096"))
 CPU_CLIENTS_MAX = int(os.environ.get("ES_CPU_CLIENTS", "32"))
 UNIT_TIMEOUT_S = 2.0
 
-WEIGHT_SUFFIXES = (".gguf", ".ggml", ".safetensors", ".basalt", ".bin",
-                   ".pth", ".pt", ".onnx", ".ckpt")
+WEIGHT_SUFFIXES = (".gguf", ".ggml", ".safetensors", ".basalt", ".ninfer",
+                   ".bin", ".pth", ".pt", ".onnx", ".ckpt")
 MODEL_FLAGS = ("--model", "-m", "--model-path", "--model-file", "--checkpoint",
                "--ckpt", "--draft", "--draft-model", "--mmproj", "--lora",
                "--weights")
@@ -72,6 +72,8 @@ SPEED_RE = re.compile(
 # Ordered: specific engines first, because "polystrata" contains "strata".
 ENGINE_SIGNATURES = (
     ("maya", re.compile(r"build/maya(\s|$)|maya\.py|serve/server\.py|/maya/", re.I)),
+    ("ninfer-all", re.compile(r"ninfer-serve|ninfer-linux|\.ninfer(\s|$)", re.I)),
+    ("prism-bonsai", re.compile(r"llama-prism|llama\.cpp-bonsai", re.I)),
     ("basalt", re.compile(r"basalt", re.I)),
     ("xolotl", re.compile(r"xolotl", re.I)),
     ("polystrata", re.compile(r"polystrata", re.I)),
@@ -85,7 +87,9 @@ ENGINE_SIGNATURES = (
     ("maestro", re.compile(r"maestro", re.I)),
 )
 SERVING_ENGINES = {"llama.cpp", "ollama", "vllm", "tgi", "sglang", "strata",
-                   "basalt", "tandem", "maya", "polystrata", "xolotl"}
+                   "basalt", "tandem", "maya", "polystrata", "xolotl",
+                   "ninfer-all", "prism-bonsai", "prism-bonsai-gpu",
+                   "prism-bonsai-27b"}
 UNKNOWN = "unknown"
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _CACHE = {}
@@ -101,7 +105,7 @@ def expand(path):
 def model_roots():
     """Configured model roots.
 
-    Portable default: ``~/Models`` (never one machine's ``/mnt`` path).
+    Portable default: ``~/ai-workspace/Models`` (never one machine's ``/mnt`` path).
     ``ES_MODEL_ROOTS`` accepts an os.pathsep list and wins; the legacy
     ``LOCAL_MODEL_ROOTS`` name is honoured for existing installs.
     """
@@ -320,6 +324,11 @@ def weight_paths(cmdline_text):
             value = args[index + 1]
             if value.lower().endswith(WEIGHT_SUFFIXES):
                 found.append(value)
+    # NInfer takes its .ninfer checkpoint as a positional argument.
+    for arg in args:
+        if (not arg.startswith("-") and arg.lower().endswith(".ninfer")
+                and arg not in found):
+            found.append(arg)
     return found
 
 
@@ -332,7 +341,8 @@ def model_names(cmdline_text, engine=None):
             names.append(name)
     if not names:
         alias = (get_arg(cmdline_text, "-a") or get_arg(cmdline_text, "--alias")
-                 or get_arg(cmdline_text, "--served-model-name"))
+                 or get_arg(cmdline_text, "--served-model-name")
+                 or get_arg(cmdline_text, "--model-id"))
         if alias:
             names.append(os.path.basename(alias))
     return names
@@ -340,7 +350,8 @@ def model_names(cmdline_text, engine=None):
 
 def served_name(cmdline_text):
     return (get_arg(cmdline_text, "-a") or get_arg(cmdline_text, "--alias")
-            or get_arg(cmdline_text, "--served-model-name"))
+            or get_arg(cmdline_text, "--served-model-name")
+            or get_arg(cmdline_text, "--model-id"))
 
 
 def served_model(port, probe=None):
@@ -800,6 +811,8 @@ def engine_hint(name):
         return "transformers"
     if lowered.endswith(".basalt"):
         return "basalt"
+    if lowered.endswith(".ninfer"):
+        return "ninfer-all"
     return ""
 
 

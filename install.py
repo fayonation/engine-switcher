@@ -55,7 +55,7 @@ DEFAULT_VERSION = "0.1.0"
 PROFILE_MODULE = "local_model_profiles.py"
 # Modules imported by the scripts (kept as .py, mode 644) rather than run as
 # standalone entrypoints. local_model_speeds.py is the shared tok/s watcher.
-MODULE_SOURCES = {PROFILE_MODULE, "local_model_speeds.py"}
+MODULE_SOURCES = {PROFILE_MODULE, "local_model_speeds.py", "local_model_context.py"}
 MAX_PAYLOAD = 8 * 1024 * 1024
 TOKEN_REL = Path(".local/state/adaptive/admit.token")
 EXCLUDED_DIRS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".git", ".ruff_cache"}

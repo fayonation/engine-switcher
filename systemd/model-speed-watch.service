@@ -1,0 +1,13 @@
+[Unit]
+Description=Record local model decode peaks from engine telemetry
+
+[Service]
+ExecStart=%h/.local/bin/model-vitals --watch-speeds
+Restart=always
+RestartSec=5
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

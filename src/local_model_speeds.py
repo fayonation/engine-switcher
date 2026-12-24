@@ -17,6 +17,7 @@ beside the scripts as ``local_model_speeds.py`` (a module, like
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import urllib.request
@@ -38,18 +39,99 @@ def sidecar_path() -> Path:
     return Path.home() / ".local/state/local-model/speeds.json"
 
 
-def fetch_metrics(port, timeout=FETCH_TIMEOUT_S):
-    """GET ``http://127.0.0.1:<port>/metrics`` as JSON, or None.
-
-    Loopback only, no proxy, bounded.  Never raises: the watcher degrades
-    to "no sample" when an engine is restarting or unreachable."""
-    request = urllib.request.Request(f"http://127.0.0.1:{port}/metrics")
+def _get(port, path, timeout):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    request = urllib.request.Request(f"http://127.0.0.1:{port}{path}")
+    with opener.open(request, timeout=timeout) as response:
+        return response.read(2 * 1024 * 1024)
+
+
+def parse_prometheus_metrics(text):
+    """Normalize llama.cpp/NInfer Prometheus /metrics into the JSON shape.
+
+    Returns {engine: {model: ""}, totals: {requests, output_tokens,
+    decode_ms}} or None when the counters are missing.  Model identity is
+    filled by the caller from /stats or /v1/models.
+    """
+    if not isinstance(text, str) or not text.strip():
+        return None
+    values = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, rest = line.partition(" ")
+        if not sep:
+            continue
+        if "{" in name:
+            name = name.split("{", 1)[0]
+        try:
+            values[name] = float(rest.split()[0])
+        except (ValueError, IndexError):
+            continue
+    output = values.get("llamacpp:tokens_predicted_total")
+    decode_s = values.get("llamacpp:tokens_predicted_seconds_total")
+    if output is None or decode_s is None:
+        return None
+    requests = values.get("ninfer:requests_total")
+    if requests is None:
+        requests = values.get("llamacpp:n_decode_total", 0)
+    return {
+        "engine": {"model": "", "gen": None},
+        "totals": {
+            "requests": requests,
+            "output_tokens": output,
+            "decode_ms": decode_s * 1000.0,
+        },
+    }
+
+
+def served_model(port, timeout=FETCH_TIMEOUT_S):
+    """Engine-served model id from /stats or /v1/models, or None."""
+    for path in ("/stats", "/v1/models"):
+        try:
+            data = json.loads(_get(port, path, timeout))
+        except (OSError, ValueError, UnicodeError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if isinstance(data.get("model"), str) and data["model"]:
+            return data["model"]
+        rows = data.get("data")
+        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+            model = rows[0].get("id")
+            if isinstance(model, str) and model:
+                return model
+    return None
+
+
+def fetch_metrics(port, timeout=FETCH_TIMEOUT_S):
+    """GET ``http://127.0.0.1:<port>/metrics`` as normalized JSON, or None.
+
+    Supports the legacy JSON /metrics shape (Strata/Xolotl) and the
+    Prometheus text shape exposed by NInfer and llama.cpp.  Loopback only, no
+    proxy, bounded.  Never raises: the watcher degrades to "no sample" when an
+    engine is restarting or unreachable."""
     try:
-        with opener.open(request, timeout=timeout) as response:
-            return json.load(response)
+        raw = _get(port, "/metrics", timeout)
     except (OSError, ValueError, UnicodeError):
         return None
+    try:
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else None
+    except (ValueError, UnicodeError):
+        pass
+    try:
+        parsed = parse_prometheus_metrics(raw.decode("utf-8", "replace"))
+    except Exception:
+        return None
+    if not parsed:
+        return None
+    model = served_model(port, timeout)
+    if not model:
+        return None
+    parsed["engine"]["model"] = model
+    return parsed
 
 
 def totals_sample(metrics, now=None):
@@ -185,6 +267,24 @@ def save(doc, path=None):
             pass
         return False
     return True
+
+
+def peak_path():
+    return sidecar_path().with_name("decode-peaks.json")
+
+
+def keep_peak(doc, model, engine, replies):
+    """Only native completed decode clocks, never mixed or partial buckets."""
+    models = doc.setdefault("models", {})
+    best = models.get(model, {}).get("tps", 0)
+    changed = False
+    for rate, count in replies:
+        if (type(count) is int and count >= 64 and type(rate) in (float, int)
+                and math.isfinite(rate) and rate > best):
+            best = rate
+            models[model] = dict(tps=rate, tokens=count, engine=engine, at=time.time())
+            changed = True
+    return changed
 
 
 def display(entry, doc, running, window_s=WINDOW_S, now=None):

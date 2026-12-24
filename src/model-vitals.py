@@ -58,7 +58,11 @@ discovery = _load_discovery()
 VRAM_OTHER_MIN_MIB = 32      # aggregate lesser GPU processes under "other"
 ENGINE_LABELS = {"maya": "Maya", "polystrata": "PolyStrata",
                  "strata": "Strata", "basalt": "Basalt",
-                 "llama.cpp": "llama.cpp", "xolotl": "Xolotl"}
+                 "llama.cpp": "llama.cpp", "xolotl": "Xolotl",
+                 "ninfer-all": "NInfer-all",
+                 "prism-bonsai": "Prism Bonsai",
+                 "prism-bonsai-gpu": "Prism Bonsai GPU",
+                 "prism-bonsai-27b": "PrismML fork"}
 HTTP_TIMEOUT_S = 0.7
 PROBE_TIMEOUT_S = 0.8
 SAMPLE_TIMEOUT_S = 4
@@ -175,6 +179,8 @@ def detect_engine(cmdline):
         return None
     argv0 = args[0] if args else ""
     base = os.path.basename(argv0).lower()
+    if base.startswith("ninfer"):
+        return "ninfer-all"
     engine = {"llama-server": "llama.cpp", "llama-cli": "llama.cpp",
               "ollama": "ollama", "vllm": "vLLM",
               "text-generation-launcher": "TGI", "sglang": "SGLang"}.get(base)
@@ -210,6 +216,16 @@ def model_identity(cmdline, engine):
         if name.lower().endswith(".basalt"):
             name = name[:-7]
         return name
+    if engine == "ninfer-all":
+        named = get_arg(cmdline, "--model-id") or alias
+        if named:
+            return named
+        try:
+            for arg in shlex.split(cmdline)[1:]:
+                if arg.lower().endswith(".ninfer"):
+                    return os.path.basename(arg)[:-7]
+        except ValueError:
+            pass
     return alias or model
 
 
@@ -563,7 +579,7 @@ def decode_speed_message(message):
     return None
 
 
-def strata_speed(port):
+def strata_speed(port, replies=None):
     """Read-only metrics: server-observed live rate or current-generation decode."""
     port = str(port)
     if not port.isdigit() or not 1 <= int(port) <= 65535:
@@ -585,6 +601,31 @@ def strata_speed(port):
         stamp = metric(data["time"])
         if stamp is None:
             return None
+        if not isinstance(live, dict):
+            return None
+        if replies is not None:
+            for row in data.get("requests") or []:
+                if not isinstance(row, dict):
+                    continue
+                n = metric(row.get("engine_generated") or row.get("output_tokens"), True)
+                ms = metric(row.get("decode_ms"))
+                rate = metric(row.get("decode_tok_s")) or (n * 1000 / ms if n and ms else None)
+                replies.append((rate, n))
+        prefill_tps = metric(live.get("prefill_tok_s_mean"))
+        prompt_read = metric(live.get("prompt_read"), True)
+        prompt_total = metric(live.get("prompt_total"), True)
+        elapsed_s = metric(live.get("elapsed_s"))
+        if live.get("state") == "reading" and prompt_total:
+            # Prefill is not decode: report it separately with progress and its
+            # own engine-observed rate so a long prompt read is visible.
+            if prefill_tps is None and prompt_read and elapsed_s:
+                prefill_tps = prompt_read / elapsed_s
+            out = {"kind": "prefill", "timestamp": stamp,
+                   "prompt_read": prompt_read, "prompt_total": prompt_total,
+                   "elapsed_s": elapsed_s}
+            if prefill_tps is not None:
+                out["prefill_tps"] = prefill_tps
+            return out
         if live.get("state") == "generating":
             # The server's tok_s is a ~2 s window and can spike (or crater)
             # around a window boundary; tok_s_mean is the honest sustained rate.
@@ -592,7 +633,10 @@ def strata_speed(port):
             if rate is None:
                 rate = metric(live.get("tok_s"))
             if rate is not None:
-                return {"tps": rate, "kind": "live (server)", "timestamp": stamp}
+                out = {"tps": rate, "kind": "live (server)", "timestamp": stamp}
+                if prefill_tps is not None:
+                    out["prefill_tps"] = prefill_tps
+                return out
         # Xolotl's serve_ds41 metrics carry the per-request decode rate and no
         # engine "gen" counter, so the authoritative value is decode_tok_s.
         requests = data.get("requests", [])
@@ -614,41 +658,135 @@ def strata_speed(port):
                 continue
             completed = started + duration
             if math.isfinite(rate) and math.isfinite(completed):
-                return {"tps": rate, "kind": "last reply", "timestamp": completed}
+                out = {"tps": rate, "kind": "last reply", "timestamp": completed}
+                # Keep the last request's prompt-read rate next to its decode rate.
+                prompt_ms = metric(request.get("prompt_ms"))
+                read = metric(request.get("prompt_read"), True)
+                direct = metric(request.get("prefill_tok_s"))
+                if read is None:
+                    total = metric(request.get("prompt_tokens"), True)
+                    read = total - (metric(request.get("reused"), True) or 0) if total else None
+                if direct:
+                    out["prefill_tps"] = direct
+                elif prompt_ms and read and read > 0:
+                    out["prefill_tps"] = read * 1000 / prompt_ms
+                return out
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError):
         unknown(f"API {port}: invalid metrics response")
     return None
 
 
-def model_speed(pid, unit, engine, port="18080", basalt=None):
+def ninfer_speed(port):
+    """NInfer session-average decode rate from /stats counters."""
+    data = http_json(port, "/stats")
+    if not isinstance(data, dict):
+        return None
+    counters = data.get("counters")
+    work = (data.get("host_work") or {}).get("work_class_seconds") or {}
+    if not isinstance(counters, dict) or not isinstance(work, dict):
+        return None
+    tokens = number(counters.get("committed_decode_tokens"), True)
+    wait = number(work.get("decode_device_wait"))
+    host = number(work.get("decode_host")) or 0.0
+    if not tokens or wait is None or wait + host <= 0:
+        return None
+    return {"tps": tokens / (wait + host), "kind": "session average",
+            "timestamp": time.time()}
+
+
+def journal_speed(pid, unit, engine, invocation="", replies=None):
+    """Keep live buckets distinct from final per-request clocks."""
+    ninfer = engine == "ninfer-all"
+    match = (f"_SYSTEMD_INVOCATION_ID={invocation}" if invocation else f"_PID={pid}")
+    result = run(["journalctl", "--user", "-b", "--no-pager", "-u", unit,
+                  match, "-n", "64", "--grep",
+                  "req#.*done|throughput |req#.*started" if ninfer else "tg_3s|eval time",
+                  "-o", "json", "--output-fields=MESSAGE,__REALTIME_TIMESTAMP"],
+                 allowed_codes=(0, 1))
+    latest, prompts, active = None, {}, False
+    events = []
+    for line in result.stdout.splitlines():
+        try:
+            row = json.loads(line)
+            msg = row["MESSAGE"]
+            stamp = int(row["__REALTIME_TIMESTAMP"]) / 1e6
+        except (ValueError, KeyError, TypeError):
+            continue
+        if isinstance(msg, str):
+            events.append((stamp, msg))
+    # journalctl --grep -n can imply --reverse depending on systemd version.
+    for stamp, msg in sorted(events, key=lambda event: (event[0], "prompt eval time" not in event[1])):
+        if ninfer:
+            if re.search(r"req#\d+ started", msg):
+                active = True
+                if time.time() - stamp <= 6:
+                    latest = None
+                continue
+            done = bool(re.search(r"req#\d+ done", msg))
+            if done:
+                active = False
+            elif "running 0" in msg or time.time() - stamp > 12:
+                continue
+            rates = {k: float(v) * (1000 if scale else 1) for k, v, scale in
+                     re.findall(r"\b(prefill|decode) ([0-9]+(?:\.[0-9]+)?)(k?) tok/s", msg)}
+            if not rates:
+                continue
+            if done and replies is not None:
+                count = re.search(r"\| output ([\d,]+)", msg)
+                if count:
+                    replies.append((rates.get("decode"), int(count[1].replace(",", ""))))
+            out = {"timestamp": stamp, "kind": "last reply" if done else "live (5s)"}
+            if done:
+                details = re.search(r"prompt ([\d,]+) \| output ([\d,]+).*?TTFT ([\d.]+ ?m?s)", msg)
+                if details:
+                    out["detail"] = f'{details[1]} in · {details[2]} out · TTFT {details[3]}'
+            if "decode" in rates:
+                out["tps"] = rates["decode"]
+            else:
+                out["kind"] = "prefill"
+            if "prefill" in rates:
+                out["prefill_tps"] = rates["prefill"]
+            elif active and latest and latest["kind"] != "last reply" and "prefill_tps" in latest:
+                out["prefill_tps"] = latest["prefill_tps"]
+            latest = out
+        else:
+            task = re.search(r"\btask\s+(\d+)", msg)
+            key = task[1] if task else ""
+            prompt = re.search(r"prompt eval time.*?,\s*([\d.]+) tokens per second", msg)
+            if prompt:
+                prompts[key] = number(prompt[1])
+                continue
+            parsed = decode_speed_message(msg)
+            if parsed:
+                latest = {"tps": parsed[0], "kind": parsed[1], "timestamp": stamp}
+                if prompts.get(key):
+                    latest["prefill_tps"] = prompts.pop(key)
+                count = re.search(r"eval time.*?/\s*(\d+) tokens", msg)
+                if count and replies is not None:
+                    replies.append((parsed[0], int(count[1])))
+    return latest
+
+
+def model_speed(pid, unit, engine, port="18080", basalt=None, invocation="", replies=None):
     """Current engine timing; Strata's live rate is explicitly server-observed."""
     if engine == "basalt":
+        if replies is not None:
+            last = (basalt or {}).get("last_timings") or {}
+            replies.append((number(last.get("predicted_per_second")), number(last.get("predicted_n"), True)))
         return basalt_speed_from_status(basalt)
     if pid <= 0:
         return None
     # Xolotl (ds41_generate --serve fronted by serve_ds41.py) exposes the same
     # /metrics shape as Strata, so the widget gets live/last-reply decode rate.
-    if engine in ("strata", "xolotl"):
-        return strata_speed(port)
-    if not unit.endswith(".service") or engine != "llama.cpp":
+    if engine in ("strata", "xolotl", "maya", "polystrata"):
+        return strata_speed(port, replies)
+    if not unit.endswith(".service") or engine not in (
+            "ninfer-all", "llama.cpp", "prism-bonsai", "prism-bonsai-gpu", "prism-bonsai-27b"):
         return None
-    result = run([
-        "journalctl", "--user", "-b", "--no-pager", "-u", unit,
-        f"_PID={pid}", "-n", "40", "--grep", "tg_3s|eval time",
-        "-o", "json", "--output-fields=MESSAGE,__REALTIME_TIMESTAMP"],
-        allowed_codes=(0, 1))  # journalctl returns 1 for no matching timing yet.
-    if result.returncode:
-        return None
-    for line in reversed(result.stdout.splitlines()):
-        try:
-            row = json.loads(line)
-            parsed = decode_speed_message(row["MESSAGE"])
-            if parsed:
-                stamp = int(row["__REALTIME_TIMESTAMP"]) / 1e6
-                return {"tps": parsed[0], "kind": parsed[1], "timestamp": stamp}
-        except (ValueError, KeyError, TypeError):
-            continue
-    return None
+    speed = journal_speed(pid, unit, engine, invocation, replies)
+    if not speed and engine == "ninfer-all" and replies is None:
+        return ninfer_speed(port)
+    return speed
 
 
 def speed_text(speed):
@@ -656,6 +794,21 @@ def speed_text(speed):
         return "— waiting for engine timing"
     age = max(0, int(time.time() - speed["timestamp"]))
     ago = f"{age}s ago" if age < 60 else f"{age // 60}m ago"
+    if speed.get("kind") == "prefill":
+        parts = []
+        if speed.get("prefill_tps") is not None:
+            parts.append(f'{speed["prefill_tps"]:.0f} tok/s prefill')
+        else:
+            parts.append("prefill")
+        total = speed.get("prompt_total")
+        read = speed.get("prompt_read") or 0
+        if total:
+            pct = max(0.0, min(100.0, 100.0 * read / total))
+            parts.append(f"{read // 1024}K/{total // 1024}K ({pct:.0f}%)")
+        elapsed = speed.get("elapsed_s")
+        if elapsed is not None:
+            parts.append(f"{elapsed / 60:.1f}m" if elapsed >= 60 else f"{elapsed:.0f}s")
+        return " · ".join(parts)
     if "prompt_tps" in speed:  # Basalt reports prompt and decode clocks separately.
         parts = []
         if speed.get("tps") is not None:
@@ -668,7 +821,10 @@ def speed_text(speed):
         if speed.get("queue"):
             parts.append(f'queue {speed["queue"]}')
         return " · ".join(parts)
-    return f'{speed["tps"]:.1f} tok/s · {speed["kind"]} · {ago}'
+    text = f'{speed["tps"]:.1f} tok/s · {speed["kind"]} · {ago}'
+    if speed.get("prefill_tps") is not None:
+        text += f' · prefill {speed["prefill_tps"]:.0f} tok/s'
+    return text
 
 
 def collect():
@@ -687,7 +843,9 @@ def collect():
                    if info and info[4] == entry["unit"]
                    and info[1] in ("llama.cpp", "strata", "basalt", "tandem",
                                    "ollama", "vLLM", "TGI", "SGLang",
-                                   "maya", "polystrata", "xolotl")]
+                                   "maya", "polystrata", "xolotl",
+                                   "ninfer-all", "prism-bonsai",
+                                   "prism-bonsai-gpu", "prism-bonsai-27b")]
         if workers:
             main_info = process_info.get(pid) or proc_info(pid)
             for worker in workers:
@@ -728,7 +886,9 @@ def collect():
                 engine = registry_engine
         serving = engine in ("llama.cpp", "ollama", "vLLM", "TGI", "SGLang",
                              "strata", "basalt", "tandem",
-                             "maya", "polystrata", "xolotl")
+                             "maya", "polystrata", "xolotl",
+                             "ninfer-all", "prism-bonsai",
+                             "prism-bonsai-gpu", "prism-bonsai-27b")
         if entry is not None or (serving and (vram is None or vram >= VRAM_OTHER_MIN_MIB)):
             # Registry identity is only expected identity, never proof of residency.
             if entry:
@@ -752,10 +912,14 @@ def collect():
                         model = api = served
                     if isinstance(health.get("max_context"), int):
                         ctx = str(health["max_context"])
-            elif engine in ("llama.cpp", "strata", "polystrata", "xolotl"):
+            elif engine in ("llama.cpp", "strata", "polystrata", "xolotl",
+                            "ninfer-all", "prism-bonsai", "prism-bonsai-gpu",
+                            "prism-bonsai-27b"):
                 api = llama_api_model(cmdline)
             if api is None and engine in ("llama.cpp", "strata", "basalt",
-                                          "maya", "polystrata", "xolotl"):
+                                          "maya", "polystrata", "xolotl",
+                                          "ninfer-all", "prism-bonsai",
+                                          "prism-bonsai-gpu", "prism-bonsai-27b"):
                 unknown(f"{unit or engine}: API identity unverified")
             if engine == "basalt":
                 context = (status or {}).get("context")
@@ -781,7 +945,8 @@ def collect():
                 "profile_engine": (profile or {}).get("engine"),
                 "vram_measured": measured_vram, "ram_measured": measured_ram,
                 "basalt": status if engine == "basalt" else None,
-                "speed": model_speed(pid, unit, engine, port, status),
+                "speed": model_speed(pid, unit, engine, port, status,
+                                     (entry or {}).get("_invocation", "")),
             })
         else:
             d["others_vram"] += vram or 0
@@ -821,7 +986,7 @@ def managed_processes():
     if not units:
         return []
     q = run(["systemctl", "--user", "show", "--no-pager",
-             "--property=Id,ActiveState,SubState,MainPID", "--", *units])
+             "--property=Id,ActiveState,SubState,MainPID,InvocationID", "--", *units])
     if q.returncode:
         return []
     found = []
@@ -839,7 +1004,7 @@ def managed_processes():
                 unknown(f"{unit}: {state}, process unknown")
                 # Synthetic negative PID keeps a loading unit visible.
                 pid = -len(found) - 1
-            found.append((int(pid), units[unit], state))
+            found.append((int(pid), dict(units[unit], _invocation=props.get("InvocationID", "")), state))
         elif state not in ("inactive", "failed"):
             unknown(f"{unit}: state unknown")
     if seen != set(units):
@@ -884,7 +1049,7 @@ def placement_info(model):
                                   if key == 'rbytes')
     except (OSError, ValueError, KeyError, StopIteration, TypeError):
         pass
-    if model['engine'] == 'strata':
+    if model['engine'] in ('strata', 'xolotl', 'maya', 'polystrata'):
         response = run(['curl', '--noproxy', '*', '--fail', '--silent', '--max-time',
                         str(HTTP_TIMEOUT_S), f"http://127.0.0.1:{model['port']}/metrics"])
         try:
@@ -945,6 +1110,8 @@ def plain_compact(d):
     mem = d.get("ram")
     if isinstance(mem, dict) and mem.get("total_mib"):
         lines.append(f"RAM {fmt_mib(mem.get('available_mib') or 0)} available")
+    if m.get("speed"):
+        lines.append(widget_rate(m["speed"]))
     visual = [v for v in (d.get("visual") or []) if isinstance(v, str)]
     if visual:
         lines.append(visual[0])
@@ -958,6 +1125,18 @@ def plain_compact(d):
     if d.get("errors"):
         lines.append("! " + "; ".join(d["errors"])[:36])
     return [clip(line) for line in lines[:5]]
+
+
+def widget_rate(speed):
+    if not speed or speed.get("kind") == "prefill":
+        return speed_text(speed)
+    pre = speed.get("prefill_tps", speed.get("prompt_tps"))
+    if pre is None or speed.get("tps") is None:
+        return speed_text(speed)
+    age = max(0, int(time.time() - speed["timestamp"]))
+    label = speed["kind"] if speed["kind"] != "last reply" else (
+        f"{age}s ago" if age < 60 else f"{age // 60}m ago")
+    return f'{speed["tps"]:.1f} decode · {pre:.0f} prefill tok/s · {label}'
 
 
 def html_widget(d):
@@ -1022,7 +1201,7 @@ def html_widget(d):
             lines.append(f'{label("STATE ")} {dim(ENGINE_LABELS.get(m["engine"], m["engine"]) + " · " + html.escape(str(state)))}')
         if not m["api"]:
             lines.append(f'{label("API   ")} {dim("UNKNOWN — unreachable/unverified")}')
-        speed = html.escape(speed_text(m.get('speed')))
+        speed = html.escape(widget_rate(m.get('speed')))
         rate, separator, detail = speed.partition(' · ')
         lines.append(f'{label("SPEED ")} {font(ACCENT, rate)}{dim(separator + detail)}')
 
@@ -1158,6 +1337,8 @@ def plain_long(d):
         out.append(f"PORT   {m['port']}")
         out.append(f"API     answers as: {m['api'] or 'UNKNOWN — unreachable/unverified'}")
         out.append(f"SPEED  {speed_text(m.get('speed'))}")
+        if (m.get("speed") or {}).get("detail"):
+            out.append("REPLY  " + m["speed"]["detail"])
         basalt = m.get('basalt') if isinstance(m.get('basalt'), dict) else {}
         if basalt:
             activity = basalt.get('activity') if isinstance(basalt.get('activity'), dict) else {}
@@ -1196,6 +1377,38 @@ def plain_long(d):
     return "\n".join(out)
 
 
+def watch_speeds():
+    """Independent of the tray; no model starts or inference requests."""
+    import local_model_speeds as speeds
+    while True:
+        ERRORS.clear()
+        doc = speeds.load(speeds.peak_path())
+        changed = False
+        for pid, row, state in managed_processes():
+            if pid <= 0 or state != "active":
+                continue
+            mid = row["id"]
+            engine = (selected_profile(row)[1] or {}).get("engine") or row["engine"]
+            process = read_process(pid)
+            if not process or process[2] != row["unit"]:
+                continue
+            port = get_arg(process[0], "--port") or row.get("port")
+            try:
+                secondary = json.loads((speeds.sidecar_path().parent / "ports" / f"{mid}.json").read_text())["port"]
+                if type(secondary) is int and 18083 <= secondary <= 18099:
+                    port = secondary
+            except (OSError, KeyError, ValueError, TypeError):
+                pass
+            replies = []
+            status = basalt_status(port, read_api_key(process[0])) if engine == "basalt" else None
+            model_speed(pid, row["unit"], engine, port, status, row["_invocation"], replies)
+            if speeds.keep_peak(doc, mid, engine, replies):
+                changed = True
+        if changed and not speeds.save(doc, speeds.peak_path()):
+            raise OSError("could not save decode peaks")
+        time.sleep(5)
+
+
 def main():
     def deadline(signum, frame):
         raise SampleDeadline("whole sample deadline exceeded")
@@ -1219,6 +1432,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--watch-speeds" in sys.argv:
+        sys.exit(watch_speeds())
     try:
         main()
     except Exception as exc:  # never leave the widget blank without a reason

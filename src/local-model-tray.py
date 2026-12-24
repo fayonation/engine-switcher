@@ -48,7 +48,11 @@ CONTEXT_OPTIONS = ("-c", "--ctx-size", "--context-size", "--max-context",
                    "--max-ctx", "--ctx")
 ENGINE_NAMES = {"basalt": "Basalt", "llama.cpp": "llama.cpp",
                 "strata": "Strata", "tandem": "Tandem", "maya": "Maya",
-                "xolotl": "Xolotl", "polystrata": "PolyStrata"}
+                "xolotl": "Xolotl", "polystrata": "PolyStrata",
+                "ninfer-all": "NInfer-all",
+                "prism-bonsai": "Prism Bonsai",
+                "prism-bonsai-gpu": "Prism Bonsai GPU",
+                "prism-bonsai-27b": "PrismML fork"}
 LABEL_LIMIT = 80
 MESSAGE_LIMIT = 600
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -168,6 +172,34 @@ def model_context(model):
                 context = _arg_int(config.get("args"), set(CONTEXT_OPTIONS))
                 if context:
                     return context
+    # Script engines keep their context default in the shared adapter or in
+    # the launcher's ${ENV:-default} expression rather than row args.
+    engine = choose_engine_label(model)
+    if isinstance(engine, str) and engine:
+        try:
+            from local_model_context import (SCRIPT_CONTEXT, SCRIPT_DEFAULT,
+                                              source as _context_source)
+            if engine in SCRIPT_CONTEXT:
+                _, _, maximum = _context_source(model)
+                default = SCRIPT_DEFAULT.get(engine, maximum)
+                if isinstance(default, int) and default > 0:
+                    return default
+        except Exception:
+            pass
+    start_script = model.get("start_script")
+    if isinstance(start_script, str) and start_script:
+        try:
+            text = Path(start_script).read_text(errors="replace")
+        except OSError:
+            text = ""
+        match = re.search(
+            r'\bCTX=["\']?\$\{[A-Za-z_][A-Za-z0-9_]*:-([1-9][0-9]*)\}',
+            text)
+        if match:
+            return int(match.group(1))
+    explicit = model.get("context")
+    if type(explicit) is int and explicit > 0:
+        return explicit
     return None
 
 
@@ -260,16 +292,43 @@ def parse_systemctl_show(text):
 
 
 def _health_context(document):
+    """Context in tokens from any backend shape the tray may probe.
+
+    Handles Basalt/Strata status, Maya health, llama.cpp/NInfer /props
+    (default_generation_settings.n_ctx), NInfer /stats (capacity.max_context)
+    and OpenAI /v1/models entries (context_length/context_window/max_model_len).
+    """
     if not isinstance(document, dict):
         return None
-    for key in ("max_context", "cache_max_tokens"):
-        value = document.get(key)
-        if type(value) is int and value > 0:
-            return value
-    context = document.get("context")
-    if isinstance(context, dict):
-        for key in ("native", "max_positions", "elastic_kv_ceiling"):
-            value = context.get(key)
+    candidates = [document]
+    rows = document.get("data")
+    if isinstance(rows, list):
+        candidates.extend(row for row in rows if isinstance(row, dict))
+    for source in candidates:
+        for key in ("max_context", "cache_max_tokens", "context_length",
+                    "context_window", "max_model_len", "n_ctx"):
+            value = source.get(key)
+            if type(value) is int and value > 0:
+                return value
+        context = source.get("context")
+        if isinstance(context, dict):
+            for key in ("native", "max_positions", "elastic_kv_ceiling"):
+                value = context.get(key)
+                if type(value) is int and value > 0:
+                    return value
+        default = source.get("default_generation_settings")
+        if isinstance(default, dict):
+            value = default.get("n_ctx")
+            if type(value) is int and value > 0:
+                return value
+        capacity = source.get("capacity")
+        if isinstance(capacity, dict):
+            value = capacity.get("max_context")
+            if type(value) is int and value > 0:
+                return value
+        meta = source.get("meta")
+        if isinstance(meta, dict):
+            value = meta.get("n_ctx")
             if type(value) is int and value > 0:
                 return value
     return None
@@ -278,10 +337,15 @@ def _health_context(document):
 def _served_id(document):
     if not isinstance(document, dict):
         return None
-    for key in ("model", "served", "model_id"):
-        value = document.get(key)
-        if isinstance(value, str) and value:
-            return value
+    candidates = [document]
+    rows = document.get("data")
+    if isinstance(rows, list):
+        candidates.extend(row for row in rows if isinstance(row, dict))
+    for source in candidates:
+        for key in ("model", "served", "model_id", "model_alias", "id"):
+            value = source.get(key)
+            if isinstance(value, str) and value:
+                return value
     return None
 
 
@@ -619,9 +683,14 @@ def freevram_rows(state):
         unit_text = f" ({unit})" if isinstance(unit, str) and unit else ""
         guard = holder.get("guard")
         if holder.get("stoppable") is not True:
+            parkable = holder.get("parkable") is True
             rows.append({
-                "label": truncate_label(f"{name} — {mib_text}"),
-                "tooltip": "not auto-stoppable",
+                "label": truncate_label(
+                    f"{name} — {mib_text}"
+                    + (" (parks on load)" if parkable else "")),
+                "tooltip": ("Closes and reopens automatically when a load "
+                            "needs this VRAM" if parkable
+                            else "not auto-stoppable"),
                 "enabled": False, "verb": None, "name": name})
         elif guard:
             reason = ("Moonlight session active"
@@ -668,10 +737,8 @@ def decide_autocheck(check):
     if not isinstance(check, dict):
         return "proceed", ""
     try:
-        shortfall = int(check.get("shortfall") or 0)
+        shortfall = max(0, int(check.get("shortfall") or 0))
         tolerance = max(0, int(check.get("tolerance") or 0))
-        shortfall = max(0, shortfall - tolerance)
-        covers = bool(check.get("covers"))
         model = str(check.get("model") or "model")
         rows = [row for row in (check.get("coverable") or [])
                 if isinstance(row, dict)]
@@ -683,8 +750,16 @@ def decide_autocheck(check):
         return "block", block
     if shortfall <= 0:
         return "proceed", ""
+    if shortfall <= tolerance:
+        # Estimate noise: never park desktop apps for a gap the switch
+        # tolerance already accepts; cmd_switch tries the load and rolls back.
+        return "proceed", ""
     free_rows = [row for row in rows if row.get("guard") is None]
-    if not covers:
+    freeable = sum(int(row.get("mib") or 0) for row in free_rows)
+    unmeasured = any(
+        int(row.get("mib") or 0) <= 0 and row.get("measured") is not True
+        for row in free_rows)
+    if freeable < shortfall and not unmeasured:
         blocked = ", ".join(
             f"{row.get('name')} ({row.get('guard')})" for row in rows
             if row.get("guard") and row.get("name")) \
@@ -695,12 +770,14 @@ def decide_autocheck(check):
             f"VRAM holders are busy ({blocked}); lower the model's context "
             "or close the other apps holding VRAM, then try again.")
         return "block", explanation
-    names = ", ".join(f"{row.get('name')} ({row.get('mib')} MiB)"
-                      for row in free_rows if row.get("name")) \
+    names = ", ".join(
+        f"{row.get('name')} ({row.get('mib')} MiB)"
+        if int(row.get("mib") or 0) > 0 else str(row.get("name"))
+        for row in free_rows if row.get("name")) \
         or "the desktop VRAM holders"
     explanation = (
         f"{model} needs {shortfall} MiB more than will be free. Freeing "
-        f"{names} covers it; they restart automatically after the load.")
+        f"{names} covers it; they close now and reopen automatically after the load.")
     return ("prompt-free" if not others else "prompt-choice"), explanation
 
 
@@ -824,9 +901,12 @@ def switch_plan(model_id, check):
         return {"decision": decision, "explanation": explanation,
                 "flags": None, "needs_dialog": False,
                 "make_room": make_room_offer(check)}
+    flags = ["switch", model_id, "--yes"]
+    if decision in ("prompt-free", "prompt-choice"):
+        # Owner decision 2026-12-14: one click makes room automatically.
+        flags.append("--free-vram")
     return {"decision": decision, "explanation": explanation,
-            "flags": ["switch", model_id, "--yes"],
-            "needs_dialog": decision in ("prompt-free", "prompt-choice"),
+            "flags": flags, "needs_dialog": False,
             "make_room": False}
 
 
@@ -1104,17 +1184,48 @@ def effective_ports(models, unit_states=None, active_doc=None):
     return ports
 
 
+def enrich_backend(health, port):
+    """Top up a terse /health (e.g. NInfer/llama.cpp status only) with the
+    engine's own /props, /stats or /v1/models context and served id."""
+    if not isinstance(health, dict) or not isinstance(port, int):
+        return health
+    merged = dict(health)
+    if _health_context(merged) and _served_id(merged):
+        return merged
+    key = read_backend_key()
+    for path in ("/props", "/stats", "/v1/models"):
+        if _health_context(merged) and _served_id(merged):
+            break
+        doc = http_json(f"http://127.0.0.1:{port}{path}", key=key,
+                        timeout=HEALTH_TIMEOUT_S)
+        if not isinstance(doc, dict):
+            continue
+        if not _health_context(merged):
+            value = _health_context(doc)
+            if value:
+                merged["context_length"] = value
+        if not _served_id(merged):
+            value = _served_id(doc)
+            if value:
+                merged["model"] = value
+    return merged
+
+
 def probe_state(models, unit_states=None):
     """Ground truth for the header: units first, then the backend."""
     ports = effective_ports(models, unit_states)
     active_doc = load_json(ACTIVE)
     secondary_ports = read_secondary_ports()
     health = None
+    health_port = None
     for port in ports[:3]:
         health = http_json(f"http://127.0.0.1:{port}/health",
                            timeout=HEALTH_TIMEOUT_S)
         if health:
+            health_port = port
             break
+    if health and health_port:
+        health = enrich_backend(health, health_port)
     status_doc = None
     if (health and health.get("service") == "basalt"
             and not (_health_context(health) and _served_id(health))):
@@ -1419,23 +1530,10 @@ def main():
                              f"Queue {model_id}")
             return
         flags = plan["flags"]
-        if plan["needs_dialog"]:
-            box = QMessageBox(None)
-            box.setIcon(QMessageBox.Icon.Question)
-            box.setWindowTitle("VRAM check")
-            box.setText(plan["explanation"])
-            free_button = box.addButton("Free & load (recommended)",
-                                        QMessageBox.ButtonRole.AcceptRole)
-            box.addButton("Load without freeing",
-                          QMessageBox.ButtonRole.ActionRole)
-            cancel_button = box.addButton("Cancel",
-                                          QMessageBox.ButtonRole.RejectRole)
-            box.setDefaultButton(free_button)
-            box.exec()
-            if box.clickedButton() is cancel_button:
-                return
-            if box.clickedButton() is free_button:
-                flags.append("--free-vram")
+        if plan.get("needs_dialog") or "--free-vram" in flags:
+            notify("Local Models",
+                   plan.get("explanation")
+                   or f"Making room and loading {truncate_label(label)}…")
         start_unload(flags, f"Switch to {truncate_label(label)}")
 
     def launch_check(model_id, label):
