@@ -1,9 +1,19 @@
 # Development
 
-Use the project-local CodeGraph CLI for symbol lookup before reading large files.
-Run `npm ci` and `CODEGRAPH_TELEMETRY=0 npx --no-install codegraph init --local-only -y`
-once, then `CODEGRAPH_TELEMETRY=0 npx --no-install codegraph query NAME`.
-Keep the index local. Node is a development dependency only.
+## Navigate with graphify first
+
+`graphify-out/graph.json` is the code graph (rebuild with `graphify update .`).
+Before reading source:
+
+```sh
+graphify def NAME
+graphify callers NAME
+graphify outline FILE
+graphify query "how does admission pick a slot"
+```
+
+Read only the lines those point to. Keep the graph local; `graphify-out/` is
+gitignored.
 
 Work in this checkout. Never read credentials into logs, commit runtime state,
 or run lifecycle tests against a real home directory. Exercise changes under

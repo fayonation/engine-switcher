@@ -12,10 +12,12 @@ configuration. Do not copy a workstation home directory into this repository.
 ## Midnight desktop
 
 Click the tray icon or choose **Models…** to search and sort the model table.
-Select a row to inspect details, switch, or unload a running model. Switching
-replaces residents; use **Settings… → Tools → Model actions** to add alongside.
-Settings also groups deferred loads, favorites, memory controls and diagnostics.
-Quitting the tray leaves models running.
+The table opens with the most recently used models on top; click a header to
+sort by another column. Select a row to inspect details, switch, or unload a
+running model. Switching replaces residents; use **Settings… → Tools → Model
+actions** to add alongside. Settings also groups deferred loads, favorites,
+memory controls and diagnostics. Quitting the tray leaves models running;
+opening the desktop picker restores the tray icon if it was quit.
 
 Context is in tokens. `≈` marks estimates (registry memory or prior generation
 speed); `—` means unknown. A running service's live RAM is systemd
@@ -30,7 +32,7 @@ Use an ordinary user account with a graphical session and a working
 include `python3`, `python3-pyqt6`, `python3-requests` and `python3-urllib3`.
 Check `nvidia-smi` and the CUDA runtime for your chosen engine. The template
 targets GPU 0. Keep hardware overrides in a private systemd user drop-in.
-Node and CodeGraph are optional developer tools; see [AGENTS.md](AGENTS.md).
+Graphify code-graph navigation is an optional developer tool; see [AGENTS.md](AGENTS.md).
 
 ## Install for one user
 
@@ -65,7 +67,7 @@ Give Bifrost the corresponding provider credential, not an application key.
 Run a preview first:
 
 ```sh
-python3 bootstrap.py "$HOME/Models/example.gguf" --id example \
+python3 bootstrap.py "$HOME/ai-workspace/Models/example.gguf" --id example \
   --server "$HOME/bin/llama-server" \
   --key-file "$HOME/.config/local-models/backend.key"
 ```
